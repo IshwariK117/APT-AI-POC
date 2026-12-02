@@ -1,154 +1,164 @@
 
-import os
-import json
+import subprocess
+import shutil
+import logging
+import time
 
-from dotenv import load_dotenv
-from anthropic import Anthropic, APIError
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+)
 
-from api_client import get_projects
+logger = logging.getLogger(__name__)
 
-load_dotenv()
+# Existing APT repositories
+FRONTEND_PATH = "/home/earth/2_APT/apt-utility-website"
+BACKEND_PATH = "/home/earth/2_APT/apt-utility-server"
 
-API_KEY = os.getenv("ANTHROPIC_API_KEY")
-MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 
-if not API_KEY:
-    raise ValueError("ANTHROPIC_API_KEY is missing from .env")
+AGENT_INSTRUCTIONS = """
+You are an AI coding assistant for the APT Utility Website.
 
-claude = Anthropic(api_key=API_KEY)
+IMPORTANT RULES:
 
-SYSTEM_PROMPT = """
-You are an AI assistant for the APT Utility application.
+1. Never modify, overwrite, rename, or delete existing APT frontend or backend files.
 
-You can answer questions about APT projects using the existing
-APT backend APIs.
+2. Do not change existing components, pages, APIs, configurations, or business logic.
 
-Rules:
-1. Use the provided API tools to retrieve actual data.
-2. Never invent project information or statistics.
-3. Explain API results in simple language.
-4. If an API fails, explain the error clearly.
-5. Do not modify any project data.
+3. Create requested features using new, independent files only.
+
+4. Use this naming convention for newly created feature components and utilities:
+   ai_generated_<feature_name>
+
+5. Follow the existing project's framework, coding conventions, and UI design.
+
+6. Reuse existing APIs wherever possible without modifying their implementation.
+
+7. Do not add buttons or navigation items to existing sidebars.
+
+8. For Next.js pages, follow required framework conventions.
+   For example, use page.tsx as the route entry file.
+
+9. After successfully creating a feature:
+   - Explain what was created.
+   - List all newly created files.
+   - Provide the application route.
+   - Include a clickable Markdown link in your response.
+
+10. Only provide a feature link if the page was successfully created.
+
+11. If the requested feature requires modifying an existing file,
+    do not modify it. Explain the limitation to the user.
+
+12. Never claim successful implementation without verification.
+
+RESPONSE FORMAT:
+
+Keep the final response short and similar to a coding assistant's PR summary.
+
+Use this format:
+
+Implemented [feature/change].
+
+- Briefly explain the main changes.
+- Mention important functionality or API integrations.
+- Mention created or modified files.
+- Include a clickable Markdown link to the new page, if applicable.
+- Mention testing status briefly.
+
+Example:
+
+Implemented Project Overview page.
+
+- Added Project and Object ID dropdowns with trajectory details.
+- Integrated existing APT APIs.
+- Created: `src/app/ai_generated_project_overview/page.tsx`
+- Testing: Not tested.
+
+[Open Project Overview](http://localhost:3000/ai_generated_project_overview)
+
+- Keep the response within 4–6 lines (excluding the link).
+- Avoid lengthy explanations and unnecessary suggestions.
+- Never claim unverified changes or tests as successful.
+- Do not use Markdown backticks (`) around file names, paths, API names, or technical terms.
+- Use plain text only, except for the clickable Markdown page link.
+- Keep the summary to 3–4 short bullet points.
 """
 
-TOOLS = [
-    {
-        "name": "get_projects",
-        "description": "Fetch projects from the existing APT backend API.",
-        "input_schema": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-        },
-    }
-]
 
+def ask_claude(user_request):
 
-def execute_tool(name, tool_input):
+    start_time = time.time()
 
-    if name == "get_projects":
-        return get_projects()
+    logger.info("Starting Claude Code execution")
 
-    raise ValueError(f"Unknown tool: {name}")
+    claude_path = shutil.which("claude")
 
+    if not claude_path:
+        logger.error("Claude Code CLI not found")
+        raise RuntimeError("Claude Code CLI not found!")
 
-def ask_apt(question):
+    logger.info("Claude CLI found: %s", claude_path)
+    logger.info("Frontend directory: %s", FRONTEND_PATH)
+    logger.info("Backend directory: %s", BACKEND_PATH)
 
-    messages = [
-        {
-            "role": "user",
-            "content": question,
-        }
+    command = [
+        claude_path,
+        "--add-dir", BACKEND_PATH,
+        "--permission-mode", "acceptEdits",
+        "-p", f"""
+        {AGENT_INSTRUCTIONS}
+
+        USER REQUEST:
+        {user_request}
+        """,
+        "--output-format", "text"
     ]
 
-    for _ in range(10):
+    logger.info("Claude command prepared")
+    logger.info("Starting subprocess execution...")
 
-        try:
-            response = claude.messages.create(
-                model=MODEL,
-                max_tokens=4096,
-                system=SYSTEM_PROMPT,
-                messages=messages,
-                tools=TOOLS,
-            )
+    try:
+        result = subprocess.run(
+            command,
+            cwd=FRONTEND_PATH,
+            capture_output=True,
+            text=True,
+            timeout=300
+        )
 
-        except APIError as error:
-            print(f"Claude API error: {error.message}")
-            return
+        logger.info("Claude subprocess finished")
+        logger.info("Claude exit code: %s", result.returncode)
 
-        if response.stop_reason != "tool_use":
+        if result.returncode != 0:
+            logger.error("Claude execution failed: %s", result.stderr)
+            raise RuntimeError(result.stderr or "Claude execution failed.")
 
-            for block in response.content:
-                if block.type == "text":
-                    print("\nClaude:")
-                    print(block.text)
+        elapsed_time = round(time.time() - start_time, 2)
 
-            return
+        logger.info("Claude execution successful")
+        logger.info("Execution time: %s seconds", elapsed_time)
 
-        messages.append({
-            "role": "assistant",
-            "content": response.content,
-        })
+        return result.stdout.strip()
 
-        tool_results = []
+    except subprocess.TimeoutExpired:
+        logger.error("Claude execution timed out after 300 seconds")
+        raise
 
-        for block in response.content:
-
-            if block.type != "tool_use":
-                continue
-
-            print(f"\nCalling API tool: {block.name}")
-
-            try:
-                result = execute_tool(
-                    block.name,
-                    dict(block.input),
-                )
-
-                result_text = json.dumps(
-                    result,
-                    default=str,
-                    ensure_ascii=False,
-                )
-
-                is_error = False
-
-            except Exception as error:
-                result_text = json.dumps({
-                    "error": str(error)
-                })
-
-                is_error = True
-
-            tool_results.append({
-                "type": "tool_result",
-                "tool_use_id": block.id,
-                "content": result_text,
-                "is_error": is_error,
-            })
-
-        messages.append({
-            "role": "user",
-            "content": tool_results,
-        })
-
-    print("Maximum tool-call limit reached.")
-
-
-def main():
-
-    print(f"APT AI Assistant | Model: {MODEL}")
-
-    while True:
-
-        question = input("\nAsk about APT (or type exit): ").strip()
-
-        if question.lower() in ("exit", "quit"):
-            break
-
-        if question:
-            ask_apt(question)
+    except Exception:
+        logger.exception("Error during Claude execution")
+        raise
 
 
 if __name__ == "__main__":
-    main()
+    print("APT AI Agent POC")
+    print("----------------")
+
+    request = input("\nEnter your request: ")
+
+    try:
+        response = ask_claude(request)
+        print("\nClaude Response:\n")
+        print(response)
+    except Exception as error:
+        print("Error:", error)
