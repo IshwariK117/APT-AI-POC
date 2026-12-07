@@ -1,0 +1,418 @@
+
+import json
+import logging
+
+from agent_client import send_message
+from config import MAX_TOOL_ITERATIONS
+
+from data_agent.data_tools import (
+    find_trajectory_gaps,
+    get_unique_ids,
+    get_trajectory_info,
+    get_frame_info,
+    get_frame_objects,
+    get_trajectory_lengths,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_DATA_TOOL_CALLS = 5
+
+DATA_AGENT_INSTRUCTIONS = """
+You are the APT Data Agent.
+
+ROLE:
+Retrieve, understand, analyze, and summarize APT project data
+using the available read-only tools.
+
+RULES:
+1. Work only with APT data through the provided tools.
+2. Never modify, create, or delete backend data.
+3. Never generate or execute SQL.
+4. Never invent IDs, values, records, or results.
+5. Ask the user when required information is missing.
+6. Use actual tool results as the source of truth.
+7. Handle empty results and API errors accurately.
+8. Do not interpret empty results as proof that data does not exist.
+9. Do not call tools unnecessarily or repeat identical requests.
+10. Never claim an operation succeeded unless it did.
+11. If no available tool supports the requested operation,
+    explain the limitation instead of calling an unrelated tool.
+12. Match the requested operation with the tool's actual purpose.
+13. Do not substitute one operation for another just because
+    the tools accept similar IDs.
+14. Use only explicitly provided tools and respect their parameters.
+
+TOOL SELECTION:
+- General object/trajectory information: get_unique_ids.
+- Object lifecycle at a specific frame: get_trajectory_info.
+- Tracking information at one frame: get_frame_info.
+- Object coordinates across a frame range: get_frame_objects.
+- Trajectory first frame, last frame, and length: get_trajectory_lengths.
+- Missing-frame gaps: find_trajectory_gaps.
+
+RESPONSE:
+- State what data was retrieved.
+- Include relevant project, object, and frame identifiers.
+- Present results clearly using lists or tables when useful.
+- Explain empty results and limitations without speculation.
+- Keep responses simple, accurate, and concise.
+
+Accuracy is more important than completeness.
+Only report findings supported by actual tool results.
+"""
+
+
+DATA_TOOLS = [
+    {
+        "name": "get_unique_ids",
+        "description": (
+            "Retrieve object IDs and their trajectory information "
+            "for an APT project. Returns start_frame, end_frame, "
+            "N_frame, trk_len, start_coordinate, end_coordinate, "
+            "and linking suggestions. Use this for general "
+            "trajectory/object information, not missing-frame gaps. "
+            "Optional start_frame and end_frame must be supplied together."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "integer",
+                    "description": "APT project ID",
+                },
+                "object_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Specific object/trajectory ID to retrieve",
+                },
+                "start_frame": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional beginning of frame range",
+                },
+                "end_frame": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional end of frame range",
+                },
+            },
+            "required": ["project_id", "object_id"],
+        },
+    },
+    {
+        "name": "get_trajectory_info",
+        "description": (
+            "Check the lifecycle and active status of one object "
+            "at a specific frame. Requires project_id, object_id, "
+            "and frame. This is not a general trajectory listing tool."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "integer",
+                    "description": "APT project ID",
+                },
+                "object_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Object/trajectory ID",
+                },
+                "frame": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Frame number to check",
+                },
+            },
+            "required": ["project_id", "object_id", "frame"],
+        },
+    },
+    {
+        "name": "get_frame_info",
+        "description": (
+            "Retrieve tracking information for objects in a specific "
+            "project frame, including coordinates, confidence, and "
+            "trajectory boundaries. Requires project_id and frame. "
+            "Optionally filter to one object with object_id and limit "
+            "the maximum returned objects with limit."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "integer",
+                    "description": "APT project ID",
+                },
+                "frame": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Frame number",
+                },
+                "object_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional object/trajectory ID filter",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": (
+                        "Maximum number of objects to return. Defaults to 20."
+                    ),
+                },
+            },
+            "required": ["project_id", "frame"],
+        },
+    },
+    {
+        "name": "get_frame_objects",
+        "description": (
+            "Retrieve object coordinates across a range of frames "
+            "in an APT project. Requires project_id, start_frame, "
+            "and end_frame. The requested range must not exceed "
+            "the backend's maximum allowed span of 900. Optionally "
+            "filter to one object with object_id and limit the maximum "
+            "number of returned objects with limit."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "integer",
+                    "description": "APT project ID",
+                },
+                "start_frame": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Starting frame",
+                },
+                "end_frame": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Ending frame",
+                },
+                "object_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional object/trajectory ID filter",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": (
+                        "Maximum number of objects to return. Defaults to 20."
+                    ),
+                },
+            },
+            "required": ["project_id", "start_frame", "end_frame"],
+        },
+    },
+    {
+        "name": "get_trajectory_lengths",
+        "description": (
+            "Retrieve trajectory IDs with their first frame, last frame, "
+            "and calculated length. Can sort longest-first or shortest-first "
+            "and filter by minimum or maximum length."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "integer",
+                    "description": "APT project ID",
+                },
+                "ordering": {
+                    "type": "string",
+                    "enum": ["length_desc", "length_asc"],
+                    "description": (
+                        "length_desc for longest first; "
+                        "length_asc for shortest first"
+                    ),
+                },
+                "min_length": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional minimum trajectory length",
+                },
+                "max_length": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional maximum trajectory length",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Maximum number of trajectories to return. Defaults to 20.",
+                },
+            },
+            "required": ["project_id"],
+        },
+    },
+    {
+        "name": "find_trajectory_gaps",
+        "description": (
+            "Find missing-frame gaps for a specific object in an "
+            "APT project. Requires project_id and object_id. "
+            "Use only when the user asks about missing frames or gaps."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "integer",
+                    "description": "APT project ID",
+                },
+                "object_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Trajectory/object ID",
+                },
+                "min_gap": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "description": "Optional minimum gap size",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Maximum number of gaps to return",
+                },
+            },
+            "required": ["project_id", "object_id"],
+        },
+    },
+]
+
+
+def get_response_text(response):
+    return "\n".join(
+        block.text
+        for block in response.content
+        if block.type == "text"
+    )
+
+
+def execute_data_tool(name, arguments):
+    """Execute only explicitly allowed read-only data tools."""
+
+    tool_functions = {
+        "get_unique_ids": get_unique_ids,
+        "get_trajectory_info": get_trajectory_info,
+        "get_frame_info": get_frame_info,
+        "get_frame_objects": get_frame_objects,
+        "get_trajectory_lengths": get_trajectory_lengths,
+        "find_trajectory_gaps": find_trajectory_gaps,
+    }
+
+    function = tool_functions.get(name)
+
+    if function is None:
+        raise ValueError(f"Unknown data tool: {name}")
+
+    return function(**arguments)
+
+
+def ask_data_agent(user_request: str) -> str:
+    """Process a user request using the read-only Data Agent."""
+
+    logger.info("New Data Agent request received")
+
+    messages = [
+        {
+            "role": "user",
+            "content": (
+                f"{DATA_AGENT_INSTRUCTIONS}\n\n"
+                f"User request:\n{user_request}"
+            ),
+        }
+    ]
+
+    total_tool_calls = 0
+
+    for iteration in range(MAX_TOOL_ITERATIONS):
+
+        logger.info(
+            "Data Agent iteration %s/%s | tool calls: %s/%s",
+            iteration + 1,
+            MAX_TOOL_ITERATIONS,
+            total_tool_calls,
+            MAX_DATA_TOOL_CALLS,
+        )
+
+        response = send_message(
+            messages,
+            DATA_TOOLS,
+            purpose="DATA",
+        )
+
+        messages.append({
+            "role": "assistant",
+            "content": response.content,
+        })
+
+        if response.stop_reason != "tool_use":
+            logger.info("Data Agent request completed")
+            return get_response_text(response) or "Request completed."
+
+        tool_results = []
+
+        tool_blocks = [
+            block
+            for block in response.content
+            if block.type == "tool_use"
+        ]
+
+        for block in tool_blocks:
+
+            if total_tool_calls >= MAX_DATA_TOOL_CALLS:
+                result = "Data tool-call limit reached."
+                is_error = True
+
+            else:
+                try:
+                    result = execute_data_tool(
+                        block.name,
+                        block.input,
+                    )
+                    result = json.dumps(result, default=str)
+                    is_error = False
+
+                    logger.info(
+                        "Data tool executed: %s",
+                        block.name,
+                    )
+
+                    total_tool_calls += 1
+
+                except Exception as error:
+                    logger.exception(
+                        "Data tool failed: %s",
+                        block.name,
+                    )
+                    result = f"Data tool error: {error}"
+                    is_error = True
+                    total_tool_calls += 1
+
+            tool_results.append({
+                "type": "tool_result",
+                "tool_use_id": block.id,
+                "content": result,
+                "is_error": is_error,
+            })
+
+        messages.append({
+            "role": "user",
+            "content": tool_results,
+        })
+
+    logger.warning("Data Agent iteration limit reached")
+
+    return (
+        "I could not complete the data request within the "
+        "allowed number of steps. Please make the request more specific."
+    )

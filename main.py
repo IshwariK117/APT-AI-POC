@@ -1,164 +1,826 @@
 
-import subprocess
-import shutil
+import json
 import logging
-import time
+import re
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
-)
+from agent_client import send_message
+from agent_tools import TOOLS, execute_tool
+from config import MAX_TOOL_ITERATIONS
+
 
 logger = logging.getLogger(__name__)
 
-# Existing APT repositories
-FRONTEND_PATH = "/home/earth/2_APT/apt-utility-website"
-BACKEND_PATH = "/home/earth/2_APT/apt-utility-server"
+MAX_TOOL_CALLS = 15
+MAX_READ_ONLY_TOOL_CALLS = 5
+
+READ_ONLY_TOOLS = {
+    "list_files",
+    "search_files",
+    "search_content",
+    "read_file",
+    "read_file_range",
+}
+
+
+def get_tool_name(tool):
+    if isinstance(tool, dict):
+        return tool.get("name")
+
+    return getattr(tool, "name", None)
+
+
+def build_creation_response(create_blocks, tool_results):
+    """Build the final response after a fully successful create-only turn."""
+
+    if not create_blocks:
+        return None
+
+    results_by_id = {
+        result.get("tool_use_id"): result
+        for result in tool_results
+    }
+
+    created_paths = []
+    route = None
+    route_folder = None
+
+    for block in create_blocks:
+        result = results_by_id.get(block.id)
+        content = result.get("content", "") if result else ""
+
+        if not result or result.get("is_error") or not content.startswith(
+            "Created file:"
+        ):
+            return None
+
+        created_path = content.removeprefix("Created file:").strip()
+        created_paths.append(created_path)
+
+        relative_path = block.input.get("relative_path", "")
+        path_parts = relative_path.replace("\\", "/").split("/")
+
+        if (
+            block.input.get("project") == "frontend"
+            and len(path_parts) >= 4
+            and path_parts[:2] == ["src", "app"]
+            and path_parts[-1] == "page.tsx"
+            and path_parts[2].startswith("ai_generated_")
+        ):
+            route_folder = path_parts[2]
+            route = "/" + "/".join(path_parts[2:-1])
+
+    response_lines = [
+        "Implemented the requested feature.",
+        "",
+        "- Created: " + ", ".join(created_paths),
+        "- Testing: Not tested.",
+    ]
+
+    if route and route_folder:
+        feature_name = re.sub(
+            r"[^a-zA-Z0-9]+",
+            " ",
+            route_folder.removeprefix("ai_generated_"),
+        ).strip().title()
+        response_lines.extend([
+            "",
+            f"[Open {feature_name}]"
+            f"(http://localhost:3000{route})",
+        ])
+
+    return "\n".join(response_lines)
+
+
+def get_complete_create_file_blocks(tool_blocks):
+    """Return only structurally complete create_file requests."""
+
+    return [
+        block
+        for block in tool_blocks
+        if (
+            get_value(block, "name") == "create_file"
+            and isinstance(get_value(block, "input"), dict)
+            and all(
+                key in get_value(block, "input")
+                for key in ("project", "relative_path", "content")
+            )
+        )
+    ]
 
 
 AGENT_INSTRUCTIONS = """
 You are an AI coding assistant for the APT Utility Website.
 
-IMPORTANT RULES:
+Your goal is to understand the user's request, inspect only the
+necessary project files, and implement the requested feature
+using new independent files.
 
-1. Never modify, overwrite, rename, or delete existing APT frontend or backend files.
+IMPORTANT SAFETY RULES:
 
-2. Do not change existing components, pages, APIs, configurations, or business logic.
+1. Never modify, overwrite, rename, or delete existing APT
+   frontend or backend files.
 
-3. Create requested features using new, independent files only.
+2. Do not change existing components, pages, APIs,
+   configurations, or business logic.
 
-4. Use this naming convention for newly created feature components and utilities:
+3. Create requested features using new files only.
+
+4. Every new feature must use a dedicated folder named:
    ai_generated_<feature_name>
 
-5. Follow the existing project's framework, coding conventions, and UI design.
+5. For Next.js pages:
+   - Create a new route folder inside src/app/.
+   - Use the ai_generated_<feature_name> naming convention.
+   - Create page.tsx inside that route folder.
+   - Example:
+     src/app/ai_generated_project_list/page.tsx
+   - Create supporting components in:
+     src/components/ai_generated_<feature_name>/
+   - Supporting component filenames must start with ai_generated_.
 
-6. Reuse existing APIs wherever possible without modifying their implementation.
+6. Follow the existing framework, coding conventions,
+   TypeScript patterns, and UI design.
 
-7. Do not add buttons or navigation items to existing sidebars.
+7. Reuse existing APIs wherever possible.
+   Never modify existing API implementations.
 
-8. For Next.js pages, follow required framework conventions.
-   For example, use page.tsx as the route entry file.
+8. Never add buttons or navigation items to existing sidebars.
 
-9. After successfully creating a feature:
-   - Explain what was created.
-   - List all newly created files.
-   - Provide the application route.
-   - Include a clickable Markdown link in your response.
+9. If the requested feature requires modifying an existing file,
+   do not modify it. Explain the limitation.
 
-10. Only provide a feature link if the page was successfully created.
+10. Never overwrite an existing file.
+    Check whether the target path already exists before creation.
 
-11. If the requested feature requires modifying an existing file,
-    do not modify it. Explain the limitation to the user.
+11. Never expose secrets or environment variables.
 
-12. Never claim successful implementation without verification.
+12. Never claim successful implementation or testing without
+    actual verification.
+
+IMPLEMENTATION WORKFLOW:
+
+Follow these steps in order.
+
+STEP 1 - UNDERSTAND:
+- Identify the feature and the relevant frontend/backend project.
+- Break the request into the minimum required implementation tasks.
+
+STEP 2 - INSPECT:
+- First, identify the exact API required for the requested feature.
+- Use search_files or search_content only when the API location is unknown.
+- Do not use multiple searches to discover the same API.
+- Read only the identified API helper file.
+- Read only one existing component if UI usage or response handling needs clarification.
+- Do not inspect unrelated API helpers or components.
+- Do not inspect the same file more than once.
+- Do not search for alternative APIs if the identified API satisfies the requirement.
+- If the API response structure is already clear, do not inspect additional files.
+- Maximum inspection budget: 5 successful read-only tool calls.
+- Once sufficient information is available, immediately proceed to implementation.
+
+STEP 3 - IMPLEMENT:
+- Once the API structure and required usage are understood,
+  stop exploring and start implementation.
+- Do not continue searching for alternative implementations
+  when an existing API already satisfies the requirement.
+- Create the required new files using create_file.
+- Create the route page and supporting component.
+- Keep implementation focused on the user's request.
+- Do not create unnecessary files.
+
+STEP 4 - VERIFY:
+- Confirm that every expected file was successfully created.
+- Check the returned file paths and creation results.
+- If possible, inspect the newly created files.
+- Do not claim that the application works unless it was tested.
+- Do not modify existing files to fix errors.
+
+IMPORTANT TOOL USAGE:
+
+- Use read-only tools only for necessary inspection.
+- Avoid repeated searches and duplicate file reads.
+- Prioritize create_file once sufficient information is available.
+- If information is missing, explain exactly what is missing.
+- Never waste remaining tool calls on unrelated exploration.
+- If the tool budget is nearly exhausted, prioritize creating
+  the required files over additional optional inspection.
+
+AFTER IMPLEMENTATION:
+
+- Explain what was created.
+- List all newly created files.
+- Mention important functionality and API integrations.
+- Provide the application route.
+- Include a clickable Markdown link only if page.tsx
+  was successfully created.
+- Mention testing status accurately.
+
+IMPLEMENTATION PRIORITY:
+
+- Inspect only the files necessary for the requested feature.
+- Read the relevant API helper and one usage example.
+- Do not repeat searches or reads for information already available.
+- Once sufficient information is available, start implementation.
+- Prioritize creating the requested files over optional investigation.
+
+TOOL USAGE RULES:
+
+- Use read_file for individual files.
+- Use search_content only for directory paths.
+- Do not read the same file more than once unless necessary.
+- Do not repeatedly inspect unrelated components.
+- After inspecting the relevant API and one usage example,
+  proceed directly to implementation.
+- Use create_file as soon as sufficient information is available.
+- Do not spend the entire tool budget on exploration.
 
 RESPONSE FORMAT:
 
-Keep the final response short and similar to a coding assistant's PR summary.
-
-Use this format:
-
-Implemented [feature/change].
+Implemented [feature name].
 
 - Briefly explain the main changes.
 - Mention important functionality or API integrations.
-- Mention created or modified files.
-- Include a clickable Markdown link to the new page, if applicable.
-- Mention testing status briefly.
+- Created: list the new files.
+- Testing: mention actual testing status.
 
-Example:
+[Open <Feature Name>](http://localhost:3000/<route_name>)
 
-Implemented Project Overview page.
-
-- Added Project and Object ID dropdowns with trajectory details.
-- Integrated existing APT APIs.
-- Created: `src/app/ai_generated_project_overview/page.tsx`
-- Testing: Not tested.
-
-[Open Project Overview](http://localhost:3000/ai_generated_project_overview)
-
-- Keep the response within 4–6 lines (excluding the link).
+Response requirements:
+- Keep the final response within 4-6 lines, excluding the link.
+- Use 3-4 short bullet points.
 - Avoid lengthy explanations and unnecessary suggestions.
-- Never claim unverified changes or tests as successful.
-- Do not use Markdown backticks (`) around file names, paths, API names, or technical terms.
-- Use plain text only, except for the clickable Markdown page link.
-- Keep the summary to 3–4 short bullet points.
+- Do not use Markdown backticks around file names or paths.
+- Use plain text except for the clickable Markdown link.
 """
+
+
+PROJECT_MAP_PATH = Path(__file__).with_name("project_map.md")
+
+try:
+    PROJECT_MAP = PROJECT_MAP_PATH.read_text(encoding="utf-8")
+except OSError:
+    PROJECT_MAP = ""
+    logger.warning("Project map unavailable: %s", PROJECT_MAP_PATH)
+
+CODE_AGENT_SYSTEM_PROMPT = AGENT_INSTRUCTIONS
+if PROJECT_MAP:
+    CODE_AGENT_SYSTEM_PROMPT += (
+        "\n\nPROJECT MAP (use this before searching the frontend):\n"
+        f"{PROJECT_MAP}"
+    )
+
+
+def get_response_text(response):
+    return "\n".join(
+        block.text
+        for block in response.content
+        if block.type == "text"
+    )
+
+
+def get_value(item, key, default=None):
+    """Read a field from either a dictionary or SDK object."""
+    if isinstance(item, dict):
+        return item.get(key, default)
+
+    return getattr(item, key, default)
+
+
+def execute_tool_cached(tool_name, arguments, tool_cache):
+    """Reuse results of identical read-only tool calls."""
+
+    if tool_name not in READ_ONLY_TOOLS:
+        return execute_tool(tool_name, arguments)
+
+    cache_key = (
+        tool_name,
+        json.dumps(arguments, sort_keys=True)
+    )
+
+    if cache_key in tool_cache:
+        logger.info("Using cached result for tool: %s", tool_name)
+        return tool_cache[cache_key]
+
+    result = execute_tool(tool_name, arguments)
+    tool_cache[cache_key] = result
+
+    return result
+
+
+def execute_read_tools(tool_blocks, tool_cache):
+    """Execute independent read-only tools in parallel."""
+
+    with ThreadPoolExecutor(
+        max_workers=min(5, len(tool_blocks))
+    ) as executor:
+
+        futures = [
+            executor.submit(
+                execute_tool_cached,
+                block.name,
+                block.input,
+                tool_cache
+            )
+            for block in tool_blocks
+        ]
+
+        return [future.result() for future in futures]
+
+
+def clean_assistant_content(content):
+    """
+    Keep only text and tool-use blocks in conversation history.
+    Remove thinking and other blocks before context compaction.
+    """
+    allowed_types = {"text", "tool_use"}
+
+    return [
+        block
+        for block in content
+        if get_value(block, "type") in allowed_types
+    ]
+
+
+def compact_conversation(
+    messages,
+    original_prompt,
+    progress_summary,
+    keep_recent_cycles=1,
+):
+    """
+    Summarize older completed tool interactions.
+
+    Preserve the original request and the latest complete
+    tool-use/result cycles.
+    """
+
+    conversation = messages[1:]
+
+    # Every completed cycle contains:
+    # 1. Assistant tool-use message
+    # 2. User tool-result message
+    if len(conversation) % 2 != 0:
+        return messages, progress_summary
+
+    cycles = [
+        (conversation[i], conversation[i + 1])
+        for i in range(0, len(conversation), 2)
+    ]
+
+    if len(cycles) <= keep_recent_cycles:
+        return messages, progress_summary
+
+    old_cycles = cycles[:-keep_recent_cycles]
+    recent_cycles = cycles[-keep_recent_cycles:]
+
+    summaries = []
+
+    for assistant_message, user_message in old_cycles:
+
+        tool_names = {}
+
+        for block in assistant_message["content"]:
+
+            if get_value(block, "type") == "tool_use":
+                tool_names[get_value(block, "id")] = (
+                    get_value(block, "name"),
+                    get_value(block, "input", {})
+                )
+
+        for result in user_message["content"]:
+
+            tool_id = get_value(result, "tool_use_id")
+            tool_info = tool_names.get(tool_id)
+
+            if not tool_info:
+                continue
+
+            tool_name, arguments = tool_info
+
+            # Do not include generated source code in summaries.
+            if tool_name == "create_file":
+                details = {
+                    "project": arguments.get("project"),
+                    "relative_path": arguments.get("relative_path"),
+                    "content_length": len(
+                        arguments.get("content", "")
+                    ),
+                }
+            else:
+                details = arguments
+
+            output = str(
+                get_value(result, "content", "")
+            )[:400]
+
+            summaries.append(
+                f"Tool: {tool_name}\n"
+                f"Arguments: {json.dumps(details, default=str)}\n"
+                f"Result: {output}"
+            )
+
+    if summaries:
+        progress_summary += "\n\n" + "\n\n".join(summaries)
+
+    # Keep the most recent 6000 characters of the summary.
+    progress_summary = progress_summary[-2500:]
+
+    updated_prompt = original_prompt
+
+    if progress_summary:
+        updated_prompt += (
+            "\n\nPROGRESS SUMMARY FROM EARLIER STEPS:\n"
+            "Use this information to avoid repeating completed exploration.\n"
+            f"{progress_summary}"
+        )
+
+    updated_messages = [
+        {
+            "role": "user",
+            "content": updated_prompt,
+        }
+    ]
+
+    for assistant_message, user_message in recent_cycles:
+        updated_messages.append(assistant_message)
+        updated_messages.append(user_message)
+
+    logger.info(
+        "Context compacted | summarized_cycles=%s | retained_cycles=%s",
+        len(old_cycles),
+        len(recent_cycles),
+    )
+
+    return updated_messages, progress_summary
 
 
 def ask_claude(user_request):
 
-    start_time = time.time()
+    logger.info("New agent request received")
 
-    logger.info("Starting Claude Code execution")
+    original_prompt = user_request
 
-    claude_path = shutil.which("claude")
-
-    if not claude_path:
-        logger.error("Claude Code CLI not found")
-        raise RuntimeError("Claude Code CLI not found!")
-
-    logger.info("Claude CLI found: %s", claude_path)
-    logger.info("Frontend directory: %s", FRONTEND_PATH)
-    logger.info("Backend directory: %s", BACKEND_PATH)
-
-    command = [
-        claude_path,
-        "--add-dir", BACKEND_PATH,
-        "--permission-mode", "acceptEdits",
-        "-p", f"""
-        {AGENT_INSTRUCTIONS}
-
-        USER REQUEST:
-        {user_request}
-        """,
-        "--output-format", "text"
+    messages = [
+        {
+            "role": "user",
+            "content": original_prompt,
+        }
     ]
 
-    logger.info("Claude command prepared")
-    logger.info("Starting subprocess execution...")
+    total_input_tokens = 0
+    total_output_tokens = 0
+    total_tool_calls = 0
+    read_only_calls = 0
 
-    try:
-        result = subprocess.run(
-            command,
-            cwd=FRONTEND_PATH,
-            capture_output=True,
-            text=True,
-            timeout=300
+    tool_cache = {}
+    progress_summary = ""
+
+    for iteration in range(MAX_TOOL_ITERATIONS):
+
+        logger.info(
+            "Agent iteration %s/%s | tool calls used: %s/%s",
+            iteration + 1,
+            MAX_TOOL_ITERATIONS,
+            total_tool_calls,
+            MAX_TOOL_CALLS,
         )
 
-        logger.info("Claude subprocess finished")
-        logger.info("Claude exit code: %s", result.returncode)
+        implementation_phase = (
+            iteration >= MAX_TOOL_ITERATIONS - 2
+            or total_tool_calls >= MAX_TOOL_CALLS - 3
+            or read_only_calls >= MAX_READ_ONLY_TOOL_CALLS
+        )
 
-        if result.returncode != 0:
-            logger.error("Claude execution failed: %s", result.stderr)
-            raise RuntimeError(result.stderr or "Claude execution failed.")
+        if implementation_phase:
+            available_tools = [
+                tool for tool in TOOLS
+                if get_tool_name(tool) == "create_file"
+            ]
+        else:
+            available_tools = (
+                TOOLS if total_tool_calls < MAX_TOOL_CALLS else []
+            )
 
-        elapsed_time = round(time.time() - start_time, 2)
+        logger.info(
+            "Tool selection | iteration=%s | implementation_phase=%s | available_tools=%s",
+            iteration + 1,
+            implementation_phase,
+            [get_tool_name(tool) for tool in available_tools],
+        )
 
-        logger.info("Claude execution successful")
-        logger.info("Execution time: %s seconds", elapsed_time)
+        message_chars = sum(
+            len(str(message.get("content", "")))
+            for message in messages
+        )
 
-        return result.stdout.strip()
+        logger.info(
+            "CLAUDE INPUT DIAGNOSTICS | iteration=%s | "
+            "messages=%s | message_chars=%s | tools=%s",
+            iteration + 1,
+            len(messages),
+            message_chars,
+            len(available_tools),
+        )
 
-    except subprocess.TimeoutExpired:
-        logger.error("Claude execution timed out after 300 seconds")
-        raise
+        for i, message in enumerate(messages):
+            content = message.get("content", "")
 
-    except Exception:
-        logger.exception("Error during Claude execution")
-        raise
+            if isinstance(content, list):
+                content_size = sum(
+                    len(str(get_value(block, "text", "")))
+                    + len(str(get_value(block, "input", "")))
+                    + len(str(get_value(block, "content", "")))
+                    for block in content
+                )
+            else:
+                content_size = len(str(content))
 
+            logger.info(
+                "MESSAGE SIZE | iteration=%s | index=%s | "
+                "role=%s | chars=%s",
+                iteration + 1,
+                i,
+                message.get("role"),
+                content_size,
+            )
 
-if __name__ == "__main__":
-    print("APT AI Agent POC")
-    print("----------------")
+        response = send_message(
+            messages,
+            available_tools,
+            purpose="CODE",
+            system_prompt=CODE_AGENT_SYSTEM_PROMPT,
+        )
 
-    request = input("\nEnter your request: ")
+        logger.info(
+            "CLAUDE TOKEN USAGE | iteration=%s | "
+            "input_tokens=%s | output_tokens=%s",
+            iteration + 1,
+            response.usage.input_tokens,
+            response.usage.output_tokens,
+        )
 
-    try:
-        response = ask_claude(request)
-        print("\nClaude Response:\n")
-        print(response)
-    except Exception as error:
-        print("Error:", error)
+        total_input_tokens += response.usage.input_tokens
+        total_output_tokens += response.usage.output_tokens
+
+        messages.append({
+            "role": "assistant",
+            "content": clean_assistant_content(response.content),
+        })
+
+        if response.stop_reason == "max_tokens":
+            response_tool_blocks = [
+                block
+                for block in response.content
+                if get_value(block, "type") == "tool_use"
+            ]
+            complete_create_blocks = get_complete_create_file_blocks(
+                response_tool_blocks
+            )
+
+            logger.warning(
+                "Claude reached max output tokens | stop_reason=%s | "
+                "complete_create_file_tool_calls=%s",
+                response.stop_reason,
+                len(complete_create_blocks),
+            )
+
+            return (
+                "Claude reached its output limit before completing the "
+                "implementation. No further tool calls were executed; "
+                "no files were created in this attempt."
+            )
+
+        if response.stop_reason != "tool_use":
+
+            logger.info(
+                "Request completed | input_tokens=%s | "
+                "output_tokens=%s | total_tokens=%s | tool_calls=%s",
+                total_input_tokens,
+                total_output_tokens,
+                total_input_tokens + total_output_tokens,
+                total_tool_calls,
+            )
+
+            return get_response_text(response) or (
+                "Claude completed without providing a response."
+            )
+
+        tool_blocks = [
+            block
+            for block in response.content
+            if block.type == "tool_use"
+        ]
+
+        allowed_tool_names = {
+            get_tool_name(tool)
+            for tool in available_tools
+        }
+
+        tool_results = []
+        index = 0
+
+        while index < len(tool_blocks):
+
+            block = tool_blocks[index]
+
+            # Reject tools that were not provided for this iteration.
+            if block.name not in allowed_tool_names:
+                logger.warning(
+                    "Rejected unauthorized tool request: %s | allowed_tools=%s",
+                    block.name,
+                    sorted(allowed_tool_names),
+                )
+
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": (
+                        f"Tool '{block.name}' is not available in this phase. "
+                        "Use only the tools provided to you. "
+                        "During implementation, use create_file."
+                    ),
+                    "is_error": True,
+                })
+
+                index += 1
+                continue
+
+            # Execute consecutive read-only tools in parallel.
+            if block.name in READ_ONLY_TOOLS:
+
+                read_blocks = []
+
+                while (
+                    index < len(tool_blocks)
+                    and tool_blocks[index].name in READ_ONLY_TOOLS
+                ):
+                    read_blocks.append(tool_blocks[index])
+                    index += 1
+
+                remaining_calls = MAX_TOOL_CALLS - total_tool_calls
+                remaining_read_only_calls = (
+                    MAX_READ_ONLY_TOOL_CALLS - read_only_calls
+                )
+
+                executable_count = min(
+                    remaining_calls,
+                    remaining_read_only_calls,
+                )
+                executable_blocks = read_blocks[:executable_count]
+                skipped_blocks = read_blocks[executable_count:]
+
+                if executable_blocks:
+
+                    logger.info(
+                        "Executing %s read-only tools in parallel",
+                        len(executable_blocks),
+                    )
+
+                    results = execute_read_tools(
+                        executable_blocks,
+                        tool_cache
+                    )
+
+                    for read_block, result in zip(
+                        executable_blocks, results
+                    ):
+                        tool_results.append({
+                            "type": "tool_result",
+                            "tool_use_id": read_block.id,
+                            "content": str(result),
+                        })
+
+                        total_tool_calls += 1
+                        read_only_calls += 1
+
+                        logger.info(
+                            "Read-only tool budget | used=%s/%s | tool=%s",
+                            read_only_calls,
+                            MAX_READ_ONLY_TOOL_CALLS,
+                            read_block.name,
+                        )
+
+                # Return an error result for every skipped tool.
+                for skipped_block in skipped_blocks:
+
+                    read_budget_exhausted = (
+                        read_only_calls >= MAX_READ_ONLY_TOOL_CALLS
+                    )
+
+                    if read_budget_exhausted:
+                        logger.warning(
+                            "Read-only exploration budget reached: %s",
+                            skipped_block.name,
+                        )
+                    else:
+                        logger.warning(
+                            "Skipping tool due to call limit: %s",
+                            skipped_block.name,
+                        )
+
+                    result_content = (
+                        "Read-only exploration budget reached. "
+                        "Use the information already collected and proceed "
+                        "with implementation."
+                        if read_budget_exhausted
+                        else (
+                            "Tool-call budget exhausted. "
+                            "Do not request more tools. "
+                            "Provide the best possible final response "
+                            "using the available results."
+                        )
+                    )
+
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": skipped_block.id,
+                        "content": result_content,
+                        "is_error": True,
+                    })
+
+            else:
+                # Execute write tools sequentially.
+                if total_tool_calls < MAX_TOOL_CALLS:
+
+                    logger.info(
+                        "Executing tool sequentially: %s",
+                        block.name
+                    )
+
+                    result = execute_tool_cached(
+                        block.name,
+                        block.input,
+                        tool_cache
+                    )
+
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": str(result),
+                    })
+
+                    total_tool_calls += 1
+
+                else:
+                    logger.warning(
+                        "Skipping tool due to call limit: %s",
+                        block.name,
+                    )
+
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": (
+                            "Tool-call budget exhausted. "
+                            "Do not request more tools. "
+                            "Provide the best possible final response "
+                            "using the available results."
+                        ),
+                        "is_error": True,
+                    })
+
+                index += 1
+
+        create_only_turn = (
+            bool(tool_blocks)
+            and all(block.name == "create_file" for block in tool_blocks)
+        )
+
+        if create_only_turn:
+            final_response = build_creation_response(
+                tool_blocks,
+                tool_results,
+            )
+
+            if final_response is not None:
+                logger.info(
+                    "All requested files created successfully; "
+                    "skipping final Claude response call",
+                )
+                return final_response
+
+        messages.append({
+            "role": "user",
+            "content": tool_results,
+        })
+
+        messages, progress_summary = compact_conversation(
+            messages,
+            original_prompt,
+            progress_summary,
+        )
+
+    logger.warning(
+        "Iteration limit reached | input_tokens=%s | "
+        "output_tokens=%s | tool_calls=%s",
+        total_input_tokens,
+        total_output_tokens,
+        total_tool_calls,
+    )
+
+    return (
+        "I reached the maximum number of analysis steps. "
+        "Please make the request more specific so I can inspect fewer files."
+    )

@@ -1,0 +1,115 @@
+import logging
+
+from agent_client import client, log_claude_usage
+from config import CLAUDE_MODEL
+
+logger = logging.getLogger(__name__)
+
+
+ROUTER_INSTRUCTIONS = """
+You are the APT assistant's request router and first conversational response.
+
+Classify requests based on what the user wants to accomplish.
+
+1. CHAT:
+For greetings, thanks, general questions, explanations, and conceptual
+questions about Python, APT, its features, or its functionality.
+
+Questions asking WHAT something is, WHY it is used, or HOW a concept
+works are CHAT when they do not require inspecting the source code
+or fetching actual project data.
+
+For CHAT, answer naturally and briefly. Prefix the response with CHAT:.
+
+2. CODE:
+For requests to inspect, explain, create, modify, or debug APT
+frontend/backend source code.
+
+Creating frontend pages, dropdowns, tables, charts, or other UI
+that uses existing APT APIs is CODE.
+
+Do not classify a request as BOTH just because the requested page
+will fetch data dynamically through existing APIs.
+
+3. DATA:
+For requests that require retrieving or analyzing actual APT
+project, object, trajectory, or frame data through backend APIs.
+
+4. BOTH:
+Only when the user explicitly needs BOTH:
+- Actual project data to be retrieved or analyzed by the Data Agent.
+- Code to be created or modified based on that retrieved result.
+
+A page that independently fetches data through existing APIs is
+CODE, not BOTH.
+
+5. CLARIFY:
+Use only when the request is genuinely ambiguous or essential
+information is missing and cannot be reasonably inferred.
+
+For an agent request, return only one category word:
+CODE, DATA, BOTH, or CLARIFY.
+
+For simple conversation, return CHAT: followed by your response.
+
+Do not add explanations to category responses.
+"""
+
+
+VALID_CATEGORIES = {"CODE", "DATA", "BOTH", "CLARIFY"}
+
+
+def route_request(
+    user_message: str,
+    pending_context: str | None = None,
+    conversation_history: list[dict[str, str]] | None = None,
+):
+    """Classify an agent request or return the router's natural chat reply."""
+
+    logger.info("Routing user request")
+
+    context = user_message
+    if pending_context:
+        context = (
+            "Pending request context:\n"
+            f"{pending_context}\n\n"
+            f"New user message:\n{user_message}"
+        )
+
+    messages = list(conversation_history or [])[-6:]
+    messages.append({"role": "user", "content": context})
+
+    response = client.messages.create(
+        model=CLAUDE_MODEL,
+        max_tokens=120,
+        system=ROUTER_INSTRUCTIONS,
+        messages=messages,
+    )
+
+    result = "".join(
+        block.text
+        for block in response.content
+        if block.type == "text"
+    ).strip()
+
+    upper_result = result.upper()
+    if upper_result.startswith("CHAT:"):
+        log_claude_usage(response, "CHAT")
+        return "CHAT", result[5:].strip()
+
+    log_claude_usage(response, "ROUTER")
+
+    category = upper_result.split()[0] if upper_result else "CLARIFY"
+    if category not in VALID_CATEGORIES:
+        logger.warning("Unexpected router response: %s", result)
+        return "CLARIFY", ""
+
+    logger.info("Router classification: %s", category)
+    return category, ""
+
+
+def classify_request(user_message: str) -> str:
+    """Compatibility wrapper for callers that only need a category."""
+
+    category, _ = route_request(user_message)
+    return category
