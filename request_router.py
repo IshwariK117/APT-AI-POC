@@ -19,6 +19,12 @@ Questions asking WHAT something is, WHY it is used, or HOW a concept
 works are CHAT when they do not require inspecting the source code
 or fetching actual project data.
 
+Conceptual questions about APT terms or features are CHAT, including
+definitions, explanations, meanings, differences, and how something
+works. Do not classify them as DATA or CLARIFY merely because they
+contain an APT keyword. Examples:
+
+
 For CHAT, answer naturally and briefly. Prefix the response with CHAT:.
 
 2. CODE:
@@ -34,6 +40,20 @@ will fetch data dynamically through existing APIs.
 3. DATA:
 For requests that require retrieving or analyzing actual APT
 project, object, trajectory, or frame data through backend APIs.
+
+Treat explicit APT data requests as DATA even when all parameters are
+already present. Examples:
+- "Retrieve the object list for project ID 27." -> DATA
+- "Show Object ID 0 details in project 21." -> DATA
+- "Show start frame, end frame and trajectory length of Object ID 0
+  in project ID 21." -> DATA
+- "Find missing frames for Object ID 7 in project ID 27." -> DATA
+- "Find missing frames in Project ID 27." -> DATA
+- "Show trajectory length for Object ID 0 in Project ID 27." -> DATA
+
+Requests asking what a programming concept means, such as
+"Explain what Python is", are CHAT unless the user asks to inspect
+APT source code or retrieve actual APT data.
 
 4. BOTH:
 Only when the user explicitly needs BOTH:

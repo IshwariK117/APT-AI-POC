@@ -50,6 +50,20 @@ def _data_value(message: str, label: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _requires_object_id(message: str, object_id: int | None) -> bool:
+    """Identify DATA requests that target one object or trajectory."""
+
+    if object_id is not None:
+        return True
+
+    return bool(re.search(
+        r"\b(?:missing\s+frames?|gaps?|trajectory\s+(?:details?|length)|"
+        r"start\s+frame|end\s+frame|object\s+details?)\b",
+        message,
+        re.IGNORECASE,
+    ))
+
+
 def _merge_data_request(
     message: str,
     start_new: bool = False,
@@ -60,6 +74,17 @@ def _merge_data_request(
 
     object_id = _data_value(message, "object")
     project_id = _data_value(message, "project")
+
+    # Some APT requests refer to the object using a standalone "ID N".
+    # Exclude the ID that belongs to an explicit project expression.
+    if object_id is None:
+        standalone_id = re.search(
+            r"(?<!project )(?<!object )\bID\s*[:#=]?\s*(\d+)\b",
+            message,
+            re.IGNORECASE,
+        )
+        if standalone_id:
+            object_id = int(standalone_id.group(1))
 
     if _pending_data_request is not None and re.fullmatch(
         r"\s*(?:project\s+id\s*)?\d+\s*", message, re.IGNORECASE
@@ -89,15 +114,42 @@ def _merge_data_request(
     if context is None:
         return message, False
 
+    original_message = str(context["message"])
     missing_project = context.get("project_id") is None
     missing_object = context.get("object_id") is None
-    if missing_project or missing_object:
+    requires_object_id = _requires_object_id(
+        str(context["message"]),
+        context.get("object_id"),
+    )
+
+    if missing_project or (requires_object_id and missing_object):
         return message, True
 
-    merged = (
-        f"{context['message']} in project ID {context['project_id']} "
-        f"for object ID {context['object_id']}"
-    )
+    if not requires_object_id:
+        _pending_data_request = None
+        return original_message, False
+
+    original_project_id = _data_value(original_message, "project")
+    original_object_id = _data_value(original_message, "object")
+
+    if original_object_id is None:
+        standalone_id = re.search(
+            r"(?<!project )(?<!object )\bID\s*[:#=]?\s*(\d+)\b",
+            original_message,
+            re.IGNORECASE,
+        )
+        if standalone_id:
+            original_object_id = int(standalone_id.group(1))
+
+    suffix = ""
+    if original_project_id is None:
+        suffix = f" in project ID {context['project_id']}"
+    if original_object_id is None:
+        suffix += f" for object ID {context['object_id']}"
+
+    merged = original_message
+    merged += suffix
+
     _pending_data_request = None
     return merged, False
 
@@ -162,6 +214,7 @@ def agent_request(request: AgentRequest):
             )
 
         logger.info("Selected agent: %s", agent_type)
+        logger.info("Pending DATA request: %s", _pending_data_request)
 
         # Step 2: Route to the appropriate agent.
         if agent_type == "CHAT":
@@ -179,10 +232,16 @@ def agent_request(request: AgentRequest):
                 request.message,
                 start_new=not pending_answer,
             )
+            logger.info(
+                "Merged DATA request | data_request=%s | missing_parameter=%s",
+                data_request,
+                missing_parameter,
+            )
 
             if missing_parameter:
                 response = "Which project ID should I check?"
             else:
+                logger.info("Calling ask_data_agent()")
                 response = ask_data_agent(data_request)
 
         elif agent_type == "BOTH":
