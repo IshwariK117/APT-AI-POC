@@ -220,3 +220,94 @@ def find_trajectory_gaps(
     )
 
     return result["data"]
+
+
+# Upper bound on per-object gap calls made by one project-level request.
+MAX_PROJECT_GAP_LOOKUPS = 50
+# Gaps kept per object; the largest ones are enough for a project summary.
+PROJECT_GAPS_PER_OBJECT = 5
+
+
+def find_project_trajectory_gaps(
+    project_id: int,
+    min_gap: int | None = None,
+    limit: int = 20,
+):
+    """Find missing-frame gaps across all objects of a project.
+
+    Reuses existing APIs: one unique-ids call lists the objects, and only
+    objects whose frame span exceeds their active frame count (N_frame >
+    trk_len) can have gaps, so only those get a trajectory-gaps call.
+    """
+    if limit < 1 or limit > 100:
+        raise ValueError("limit must be between 1 and 100")
+
+    result = api_request(
+        method="GET",
+        endpoint=f"/api/v1/videos/{project_id}/unique-ids/",
+    )
+    objects = result["data"].get("objects", [])
+
+    # Objects with gaps, most missing frames first.
+    candidates = sorted(
+        (
+            obj for obj in objects
+            if obj["N_frame"] > obj["trk_len"]
+        ),
+        key=lambda obj: (
+            -(obj["N_frame"] - obj["trk_len"]),
+            obj["object_id"],
+        ),
+    )
+    lookups = candidates[:MAX_PROJECT_GAP_LOOKUPS]
+
+    objects_with_gaps = []
+    failed_object_ids = []
+
+    for obj in lookups:
+        params = {
+            "object_id": obj["object_id"],
+            "limit": PROJECT_GAPS_PER_OBJECT,
+        }
+        if min_gap is not None:
+            params["min_gap"] = min_gap
+
+        try:
+            gap_result = api_request(
+                method="GET",
+                endpoint=f"/api/v1/videos/{project_id}/trajectory-gaps/",
+                params=params,
+            )
+        except Exception:
+            failed_object_ids.append(obj["object_id"])
+            continue
+
+        data = gap_result["data"]
+        if data.get("gaps"):
+            objects_with_gaps.append({
+                "object_id": obj["object_id"],
+                "missing_frames": obj["N_frame"] - obj["trk_len"],
+                "largest_gap": data.get("largest_gap"),
+                "gaps": data["gaps"],
+            })
+
+    objects_with_gaps.sort(
+        key=lambda item: (
+            -(item["largest_gap"]["gap"] if item["largest_gap"] else 0),
+            item["object_id"],
+        )
+    )
+
+    return {
+        "project_id": project_id,
+        "total_objects": len(objects),
+        "objects_with_possible_gaps": len(candidates),
+        "objects_checked": len(lookups),
+        "lookup_truncated": len(candidates) > len(lookups),
+        "objects_with_gaps_found": len(objects_with_gaps),
+        "returned_count": min(len(objects_with_gaps), limit),
+        "truncated": len(objects_with_gaps) > limit,
+        "failed_object_ids": failed_object_ids,
+        "gap_limit_per_object": PROJECT_GAPS_PER_OBJECT,
+        "objects": objects_with_gaps[:limit],
+    }

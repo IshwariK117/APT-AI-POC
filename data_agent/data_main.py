@@ -6,6 +6,7 @@ from agent_client import send_message
 from config import MAX_TOOL_ITERATIONS
 
 from data_agent.data_tools import (
+    find_project_trajectory_gaps,
     find_trajectory_gaps,
     get_unique_ids,
     get_trajectory_info,
@@ -49,7 +50,12 @@ TOOL SELECTION:
 - Tracking information at one frame: get_frame_info.
 - Object coordinates across a frame range: get_frame_objects.
 - Trajectory first frame, last frame, and length: get_trajectory_lengths.
-- Missing-frame gaps: find_trajectory_gaps.
+- Missing-frame gaps for one object (Project ID and Object ID given):
+  find_trajectory_gaps.
+- Missing-frame gaps for all objects (only Project ID given):
+  find_project_trajectory_gaps. Never loop find_trajectory_gaps over
+  objects yourself. If lookup_truncated or truncated is true, say the
+  results are partial and show the counts.
 
 RESPONSE:
 - State what data was retrieved.
@@ -297,6 +303,39 @@ DATA_TOOLS = [
             "required": ["project_id", "object_id"],
         },
     },
+    {
+        "name": "find_project_trajectory_gaps",
+        "description": (
+            "Find missing-frame gaps for ALL objects in an APT project. "
+            "Use when the user gives only a Project ID. Requires "
+            "project_id. Returns objects with gaps, largest gap first, "
+            "plus counts and truncation flags. For one specific object "
+            "use find_trajectory_gaps instead."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "integer",
+                    "description": "APT project ID",
+                },
+                "min_gap": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "description": "Optional minimum gap size",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": (
+                        "Maximum number of objects to return. Defaults to 20."
+                    ),
+                },
+            },
+            "required": ["project_id"],
+        },
+    },
 ]
 
 
@@ -318,6 +357,7 @@ def execute_data_tool(name, arguments):
         "get_frame_objects": get_frame_objects,
         "get_trajectory_lengths": get_trajectory_lengths,
         "find_trajectory_gaps": find_trajectory_gaps,
+        "find_project_trajectory_gaps": find_project_trajectory_gaps,
     }
 
     function = tool_functions.get(name)

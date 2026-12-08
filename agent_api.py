@@ -41,6 +41,13 @@ def _simple_chat_response(message: str) -> str | None:
     return None
 
 
+# A short reply to a parameter question: "27", "project id 27", "object 0".
+_PENDING_ANSWER = re.compile(
+    r"\s*(?:(?:project|object)(?:\s*id)?\s*[:#=]?\s*)?\d+\s*",
+    re.IGNORECASE,
+)
+
+
 def _data_value(message: str, label: str) -> int | None:
     match = re.search(
         rf"\b{label}\s*(?:id)?\s*[:#=]?\s*(\d+)\b",
@@ -51,13 +58,17 @@ def _data_value(message: str, label: str) -> int | None:
 
 
 def _requires_object_id(message: str, object_id: int | None) -> bool:
-    """Identify DATA requests that target one object or trajectory."""
+    """Identify DATA requests that target one object or trajectory.
+
+    Missing-frame requests are not listed: with only a Project ID they
+    cover every object in the project.
+    """
 
     if object_id is not None:
         return True
 
     return bool(re.search(
-        r"\b(?:missing\s+frames?|gaps?|trajectory\s+(?:details?|length)|"
+        r"\b(?:trajectory\s+(?:details?|length)|"
         r"start\s+frame|end\s+frame|object\s+details?)\b",
         message,
         re.IGNORECASE,
@@ -67,8 +78,12 @@ def _requires_object_id(message: str, object_id: int | None) -> bool:
 def _merge_data_request(
     message: str,
     start_new: bool = False,
-) -> tuple[str, bool]:
-    """Merge explicit IDs into the small pending DATA context."""
+) -> tuple[str, str | None]:
+    """Merge explicit IDs into the small pending DATA context.
+
+    Returns (request, missing) where missing is "project", "object",
+    or None when the request is complete.
+    """
 
     global _pending_data_request
 
@@ -86,10 +101,17 @@ def _merge_data_request(
         if standalone_id:
             object_id = int(standalone_id.group(1))
 
-    if _pending_data_request is not None and re.fullmatch(
-        r"\s*(?:project\s+id\s*)?\d+\s*", message, re.IGNORECASE
+    # A bare number answers whichever parameter is currently missing.
+    if (
+        not start_new
+        and _pending_data_request is not None
+        and re.fullmatch(r"\s*\d+\s*", message)
     ):
-        project_id = int(re.search(r"\d+", message).group())
+        number = int(message)
+        if _pending_data_request.get("project_id") is None:
+            project_id = number
+        elif _pending_data_request.get("object_id") is None:
+            object_id = number
 
     if start_new:
         # A new object request replaces old IDs instead of inheriting them.
@@ -112,7 +134,7 @@ def _merge_data_request(
 
     context = _pending_data_request
     if context is None:
-        return message, False
+        return message, None
 
     original_message = str(context["message"])
     missing_project = context.get("project_id") is None
@@ -122,12 +144,15 @@ def _merge_data_request(
         context.get("object_id"),
     )
 
-    if missing_project or (requires_object_id and missing_object):
-        return message, True
+    if missing_project:
+        return message, "project"
+
+    if requires_object_id and missing_object:
+        return message, "object"
 
     if not requires_object_id:
         _pending_data_request = None
-        return original_message, False
+        return original_message, None
 
     original_project_id = _data_value(original_message, "project")
     original_object_id = _data_value(original_message, "object")
@@ -151,7 +176,7 @@ def _merge_data_request(
     merged += suffix
 
     _pending_data_request = None
-    return merged, False
+    return merged, None
 
 
 app = FastAPI(title="APT AI Agent API")
@@ -185,11 +210,7 @@ def agent_request(request: AgentRequest):
         # A numeric answer to a pending parameter question is deterministic.
         pending_answer = (
             _pending_data_request is not None
-            and re.fullmatch(
-                r"\s*(?:project\s+id\s*)?\d+\s*",
-                request.message,
-                re.IGNORECASE,
-            )
+            and _PENDING_ANSWER.fullmatch(request.message) is not None
         )
 
         fast_chat_response = _simple_chat_response(request.message)
@@ -239,7 +260,11 @@ def agent_request(request: AgentRequest):
             )
 
             if missing_parameter:
-                response = "Which project ID should I check?"
+                response = (
+                    "Which Project ID should I check?"
+                    if missing_parameter == "project"
+                    else "Which Object ID should I check?"
+                )
             else:
                 logger.info("Calling ask_data_agent()")
                 response = ask_data_agent(data_request)
