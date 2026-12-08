@@ -20,6 +20,26 @@ logger = logging.getLogger(__name__)
 _pending_data_request: dict[str, object] | None = None
 _recent_conversation: list[dict[str, str]] = []
 
+_SIMPLE_CHAT_RESPONSES = (
+    (re.compile(
+        r"^(?:hi|hello|hey|good morning|good afternoon|good evening)"
+        r"[!,.?\s]*$",
+        re.IGNORECASE,
+    ), "Hi! How can I help you with APT today?"),
+    (re.compile(
+        r"^(?:thanks|thank you|thankyou|thx)[!,.?\s]*$",
+        re.IGNORECASE,
+    ), "You're welcome! How can I help with APT?"),
+)
+
+
+def _simple_chat_response(message: str) -> str | None:
+    for pattern, response in _SIMPLE_CHAT_RESPONSES:
+        if pattern.fullmatch(message.strip()):
+            return response
+
+    return None
+
 
 def _data_value(message: str, label: str) -> int | None:
     match = re.search(
@@ -120,8 +140,14 @@ def agent_request(request: AgentRequest):
             )
         )
 
-        # Step 1: Let Claude classify or answer naturally in one call.
-        if pending_answer:
+        fast_chat_response = _simple_chat_response(request.message)
+
+        # Step 1: Handle obvious casual messages locally; route everything
+        # else through Claude's existing classification flow.
+        if fast_chat_response is not None:
+            agent_type, chat_response = "CHAT", fast_chat_response
+            logger.info("Simple chat fast path selected")
+        elif pending_answer:
             agent_type, chat_response = "DATA", ""
         else:
             pending_text = (
