@@ -9,6 +9,17 @@ from pydantic import BaseModel
 from main import ask_claude
 from request_router import route_request
 from data_agent.data_main import ask_data_agent
+from data_agent.write_operations.confirmation import (
+    cancel_link_action,
+    format_link_preview,
+    get_pending_link_action,
+)
+from data_agent.write_operations.write_executor import (
+    LinkPrevalidationError,
+    execute_confirmed_link,
+    prepare_link_action,
+)
+from data_agent.write_operations.write_client import LinkBackendError
 
 logging.basicConfig(
     level=logging.INFO,
@@ -18,7 +29,76 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 _pending_data_request: dict[str, object] | None = None
+_pending_link_request: dict[str, object] | None = None
 _recent_conversation: list[dict[str, str]] = []
+
+_LINK_REQUEST = re.compile(r"\b(?:link|merge|join)\b", re.IGNORECASE)
+_CONFIRM_LINK = re.compile(r"^\s*confirm\s+link\s*$", re.IGNORECASE)
+_CANCEL_LINK = re.compile(r"^\s*cancel\s+link\s*$", re.IGNORECASE)
+
+
+def _link_ids(message: str) -> list[int]:
+    return [int(value) for value in re.findall(
+        r"\bobject\s*(?:id)?\s*[:#=]?\s*(\d+)\b",
+        message,
+        re.IGNORECASE,
+    )]
+
+
+def _link_request_ids(message: str) -> tuple[int | None, int | None, int | None]:
+    project_match = re.search(
+        r"\bproject\s*(?:id)?\s*[:#=]?\s*(\d+)\b",
+        message,
+        re.IGNORECASE,
+    )
+    object_ids = _link_ids(message)
+    if len(object_ids) < 2:
+        return (
+            int(project_match.group(1)) if project_match else None,
+            object_ids[0] if object_ids else None,
+            None,
+        )
+
+    # For “merge X into Y”, Y is the surviving target (object 1).
+    merge_match = re.search(
+        r"\bmerge\s+object\s*(?:id)?\s*[:#=]?\s*(\d+)\s+into\s+"
+        r"object\s*(?:id)?\s*[:#=]?\s*(\d+)",
+        message,
+        re.IGNORECASE,
+    )
+    if merge_match:
+        object_ids = [int(merge_match.group(2)), int(merge_match.group(1))]
+
+    return (
+        int(project_match.group(1)) if project_match else None,
+        object_ids[0],
+        object_ids[1],
+    )
+
+
+def _merge_link_request(message: str):
+    global _pending_link_request
+    project_id, object_1_id, object_2_id = _link_request_ids(message)
+    pending = _pending_link_request
+    if pending is not None:
+        if project_id is None:
+            project_id = pending.get("project_id")
+        ids = [value for value in (object_1_id, object_2_id) if value is not None]
+        if not ids and re.fullmatch(r"\s*\d+\s*", message):
+            ids = [int(message)]
+        existing = [pending.get("object_1_id"), pending.get("object_2_id")]
+        for value in ids:
+            if existing[0] is None:
+                existing[0] = value
+            elif existing[1] is None:
+                existing[1] = value
+        object_1_id, object_2_id = existing
+    _pending_link_request = {
+        "project_id": project_id,
+        "object_1_id": object_1_id,
+        "object_2_id": object_2_id,
+    }
+    return project_id, object_1_id, object_2_id
 
 _SIMPLE_CHAT_RESPONSES = (
     (re.compile(
@@ -196,7 +276,7 @@ class AgentRequest(BaseModel):
 
 @app.post("/agent/request")
 def agent_request(request: AgentRequest):
-    global _pending_data_request, _recent_conversation
+    global _pending_data_request, _pending_link_request, _recent_conversation
 
     if not request.message.strip():
         raise HTTPException(
@@ -206,6 +286,146 @@ def agent_request(request: AgentRequest):
 
     try:
         logger.info("Received frontend agent request")
+
+        pending_link = get_pending_link_action()
+        if (
+            pending_link is not None
+            and not _CONFIRM_LINK.fullmatch(request.message)
+            and not _CANCEL_LINK.fullmatch(request.message)
+            and _LINK_REQUEST.search(request.message)
+        ):
+            # A new link request supersedes any stale pending confirmation.
+            logger.info("New link request supersedes pending action")
+            cancel_link_action()
+            pending_link = None
+
+        if pending_link is not None:
+            if _CONFIRM_LINK.fullmatch(request.message):
+                logger.info(
+                    "Link confirmation received | action_id=%s | project_id=%s | "
+                    "object_1_id=%s | object_2_id=%s",
+                    pending_link["action_id"], pending_link["project_id"],
+                    pending_link["object_1_id"], pending_link["object_2_id"],
+                )
+                try:
+                    try:
+                        result, verified, action = execute_confirmed_link()
+                    finally:
+                        # Never leave a consumed/failed action behind.
+                        cancel_link_action()
+                except LinkBackendError as error:
+                    response = f"The link was not performed: {error}"
+                    logger.info("Link rejected by backend | error=%s", error)
+                except Exception:
+                    logger.exception("Confirmed link execution failed")
+                    response = "The link could not be completed. No success was reported."
+                else:
+                    response = (
+                        f"Objects linked successfully. Object ID {action['object_2_id']} "
+                        f"was linked into surviving Object ID {action['object_1_id']} "
+                        f"in Project {action['project_id']}."
+                    )
+                    if verified:
+                        response += " Updated object information was verified successfully."
+                    else:
+                        response += " The link succeeded, but updated information could not be verified."
+                agent_type = "DATA"
+            elif _CANCEL_LINK.fullmatch(request.message):
+                logger.info(
+                    "Link cancellation received | action_id=%s | project_id=%s",
+                    pending_link["action_id"], pending_link["project_id"],
+                )
+                cancel_link_action()
+                response = "The pending link operation was cancelled."
+                agent_type = "DATA"
+            else:
+                logger.info(
+                    "Link confirmation still pending | action_id=%s | project_id=%s",
+                    pending_link["action_id"], pending_link["project_id"],
+                )
+                response = format_link_preview(pending_link)
+                agent_type = "DATA"
+
+            _recent_conversation.extend([
+                {"role": "user", "content": request.message[:2000]},
+                {"role": "assistant", "content": str(response)[:2000]},
+            ])
+            _recent_conversation = _recent_conversation[-6:]
+            logger.info("Final agent response returned | agent=%s", agent_type)
+            return {
+                "success": True,
+                "agent": agent_type,
+                "response": response,
+            }
+
+        is_new_link_request = bool(_LINK_REQUEST.search(request.message))
+        if is_new_link_request or _pending_link_request is not None:
+            logger.info("Request identified as LINK operation")
+            if is_new_link_request:
+                # A complete new link request must never inherit IDs from a
+                # previously rejected or incomplete link request.
+                _pending_link_request = None
+            project_id, object_1_id, object_2_id = _merge_link_request(request.message)
+            logger.info(
+                "Link request identifiers extracted | project_id=%s | object_1_id=%s | object_2_id=%s",
+                project_id, object_1_id, object_2_id,
+            )
+            missing = []
+            if project_id is None:
+                missing.append("Project ID")
+            if object_1_id is None or object_2_id is None:
+                missing.append("both Object IDs")
+            if missing:
+                response = "Please provide " + " and ".join(missing) + " to prepare the link."
+                agent_type = "DATA"
+            else:
+                try:
+                    action = prepare_link_action(project_id, object_1_id, object_2_id)
+                except LinkPrevalidationError as error:
+                    _pending_link_request = None
+                    logger.info(
+                        "Link rejected before confirmation | project_id=%s | "
+                        "object_1_id=%s | object_2_id=%s | reason=%s",
+                        error.project_id, error.object_1[0], error.object_2[0], error,
+                    )
+                    response = (
+                        "Link operation not allowed.\n\n"
+                        f"- Object {error.object_1[0]}: frames "
+                        f"{error.object_1[1]}–{error.object_1[2]}\n"
+                        f"- Object {error.object_2[0]}: frames "
+                        f"{error.object_2[1]}–{error.object_2[2]}\n\n"
+                        f"Reason: {error}\n\n"
+                        "No changes have been made to the project."
+                    )
+                    agent_type = "DATA"
+                    action = None
+                except ValueError as error:
+                    _pending_link_request = None
+                    logger.info("Link rejected before confirmation | error=%s", error)
+                    response = f"The link cannot be prepared: {error}"
+                    agent_type = "DATA"
+                    action = None
+                else:
+                    _pending_link_request = None
+                    response = format_link_preview(action)
+                    logger.info(
+                        "Link confirmation preview shown | action_id=%s | project_id=%s | "
+                        "object_1_id=%s | object_2_id=%s",
+                        action["action_id"], project_id, object_1_id, object_2_id,
+                    )
+                    agent_type = "DATA"
+
+            _recent_conversation.extend([
+                {"role": "user", "content": request.message[:2000]},
+                {"role": "assistant", "content": str(response)[:2000]},
+            ])
+            _recent_conversation = _recent_conversation[-6:]
+            logger.info("Final agent response returned | agent=%s", agent_type)
+            return {
+                "success": True,
+                "agent": agent_type,
+                "response": response,
+            }
 
         # A numeric answer to a pending parameter question is deterministic.
         pending_answer = (
@@ -286,6 +506,8 @@ def agent_request(request: AgentRequest):
             {"role": "assistant", "content": str(response)[:2000]},
         ])
         _recent_conversation = _recent_conversation[-6:]
+
+        logger.info("Final agent response returned | agent=%s", agent_type)
 
         return {
             "success": True,
