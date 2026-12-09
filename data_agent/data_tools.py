@@ -263,3 +263,31 @@ def get_next_link_candidates(
         params=params,
     )
     return result["data"]
+
+
+def get_trajectory_clip_suggestions(
+    project_id: int,
+    object_id: int,
+    start_frame: int | None = None,
+    end_frame: int | None = None,
+    limit: int = 5,
+):
+    """Retrieve backend-calculated unusual-movement clip suggestions."""
+    if limit < 1 or limit > 20:
+        raise ValueError("limit must be between 1 and 20")
+
+    payload = {
+        "object_id": object_id,
+        "limit": limit,
+    }
+    if start_frame is not None:
+        payload["start_frame"] = start_frame
+    if end_frame is not None:
+        payload["end_frame"] = end_frame
+
+    result = api_request(
+        method="POST",
+        endpoint=f"/api/v1/videos/{project_id}/trajectory-clip-suggestions/",
+        json=payload,
+    )
+    return result["data"]

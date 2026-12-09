@@ -9,6 +9,7 @@ from data_agent.data_tools import (
     find_project_trajectory_gaps,
     find_trajectory_gaps,
     get_next_link_candidates,
+    get_trajectory_clip_suggestions,
     get_unique_ids,
     get_trajectory_info,
     get_frame_info,
@@ -63,6 +64,11 @@ TOOL SELECTION:
   never loop find_trajectory_gaps over objects yourself.
 - Do not confuse next-link candidates with persisted ObjectLinkingSuggestion
   fields or internal-break trajectory matching.
+- Clipping suggestions, clip suggestions, suggested frames to clip, or
+  unusual movement intervals: get_trajectory_clip_suggestions. This only
+  recommends intervals; it does not perform trajectory clipping.
+- Do not confuse clipping suggestions with trajectory gaps, next-link
+  candidates, or persisted linking suggestions.
 
 RESPONSE:
 - State what data was retrieved.
@@ -99,6 +105,45 @@ Only report findings supported by actual tool results.
 
 
 DATA_TOOLS = [
+    {
+        "name": "get_trajectory_clip_suggestions",
+        "description": (
+            "Retrieve backend suggestions for unusual-movement intervals "
+            "in one object's trajectory. Requires project_id and object_id. "
+            "Optional start_frame, end_frame, and limit (1-20, default 5). "
+            "The backend uses the object's stored range when frames are "
+            "omitted. This recommends intervals only; it does not perform "
+            "trajectory clipping."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "integer", "description": "APT project ID"},
+                "object_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Object/trajectory ID; 0 is valid",
+                },
+                "start_frame": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional start of analyzed range",
+                },
+                "end_frame": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional end of analyzed range",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "description": "Maximum suggestions; defaults to 5",
+                },
+            },
+            "required": ["project_id", "object_id"],
+        },
+    },
     {
         "name": "get_next_link_candidates",
         "description": (
@@ -418,6 +463,7 @@ def execute_data_tool(name, arguments):
         "find_trajectory_gaps": find_trajectory_gaps,
         "find_project_trajectory_gaps": find_project_trajectory_gaps,
         "get_next_link_candidates": get_next_link_candidates,
+        "get_trajectory_clip_suggestions": get_trajectory_clip_suggestions,
     }
 
     function = tool_functions.get(name)
