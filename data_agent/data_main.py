@@ -8,6 +8,7 @@ from config import MAX_TOOL_ITERATIONS
 from data_agent.data_tools import (
     find_project_trajectory_gaps,
     find_trajectory_gaps,
+    get_next_link_candidates,
     get_unique_ids,
     get_trajectory_info,
     get_frame_info,
@@ -46,6 +47,11 @@ RULES:
 
 TOOL SELECTION:
 - General object/trajectory information: get_unique_ids.
+- General linking-suggestion, next-link, or "which object should I link
+  next" requests: use get_next_link_candidates with project_id and
+  object_id. These return dynamically calculated candidate objects.
+- Explicit persisted fields such as best_match, best_match_score,
+  second_match, or other_matches: use get_unique_ids.
 - Object lifecycle at a specific frame: get_trajectory_info.
 - Tracking information at one frame: get_frame_info.
 - Object coordinates across a frame range: get_frame_objects.
@@ -53,9 +59,10 @@ TOOL SELECTION:
 - Missing-frame gaps for one object (Project ID and Object ID given):
   find_trajectory_gaps.
 - Missing-frame gaps for all objects (only Project ID given):
-  find_project_trajectory_gaps. Never loop find_trajectory_gaps over
-  objects yourself. If lookup_truncated or truncated is true, say the
-  results are partial and show the counts.
+  find_project_trajectory_gaps. This calls the backend project-wide API;
+  never loop find_trajectory_gaps over objects yourself.
+- Do not confuse next-link candidates with persisted ObjectLinkingSuggestion
+  fields or internal-break trajectory matching.
 
 RESPONSE:
 - State what data was retrieved.
@@ -72,6 +79,17 @@ RESPONSE:
   Trajectory length, Start coordinate, and End coordinate.
 - Include coordinates and frame counts when they are present in the
   tool result and relevant to the user's request.
+- For general linking-suggestion requests, report the returned next-link
+  candidates accurately, including candidate object_id, start_frame,
+  start_coordinate, and coordinate_distance when present.
+- For explicit persisted-field requests, report these fields exactly:
+  best_match, best_match_score, best_match_uncertainty, second_match,
+  second_match_score, and other_matches.
+- Explain null linking fields as no value returned for that field, and an
+  empty other_matches list as no additional matches returned. Say that no
+  linking suggestions were returned only when the actual tool result has
+  no suggestion values or lists.
+- Never invent object IDs, scores, uncertainty values, or match rankings.
 - Do not describe internal tool selection or why a particular tool was used.
 - Add a short explanation only when it clarifies the result or a limitation.
 
@@ -82,13 +100,54 @@ Only report findings supported by actual tool results.
 
 DATA_TOOLS = [
     {
+        "name": "get_next_link_candidates",
+        "description": (
+            "Retrieve backend-calculated next-link candidates for one "
+            "object. Requires project_id and object_id. The backend "
+            "applies frame_window, max_distance, and limit. This is "
+            "the correct tool for general linking suggestions, next-link "
+            "requests, and deciding which object to link next. It is "
+            "separate from persisted best_match and other_matches fields."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "integer", "description": "APT project ID"},
+                "object_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Source object/trajectory ID",
+                },
+                "frame_window": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional frame window; defaults to 5",
+                },
+                "max_distance": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Optional maximum coordinate distance; defaults to 100",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional maximum candidates; defaults to 20",
+                },
+            },
+            "required": ["project_id", "object_id"],
+        },
+    },
+    {
         "name": "get_unique_ids",
         "description": (
             "Retrieve object IDs and their trajectory information "
             "for an APT project. Returns start_frame, end_frame, "
             "N_frame, trk_len, start_coordinate, end_coordinate, "
-            "and linking suggestions. Use this for general "
-            "trajectory/object information, not missing-frame gaps. "
+            "and linking suggestions: best_match, best_match_score, "
+            "best_match_uncertainty, second_match, second_match_score, "
+            "and other_matches. Use this for general "
+            "trajectory/object information or explicit persisted linking "
+            "fields, not general next-link suggestions or missing-frame gaps. "
             "Optional start_frame and end_frame must be supplied together."
         ),
         "input_schema": {
@@ -358,6 +417,7 @@ def execute_data_tool(name, arguments):
         "get_trajectory_lengths": get_trajectory_lengths,
         "find_trajectory_gaps": find_trajectory_gaps,
         "find_project_trajectory_gaps": find_project_trajectory_gaps,
+        "get_next_link_candidates": get_next_link_candidates,
     }
 
     function = tool_functions.get(name)
