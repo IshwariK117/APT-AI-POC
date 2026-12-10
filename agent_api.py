@@ -36,6 +36,10 @@ _recent_conversation: list[dict[str, str]] = []
 
 _LINK_REQUEST = re.compile(r"\b(?:link|merge|join)\b", re.IGNORECASE)
 _NEXT_LINK_REQUEST = re.compile(r"\bnext\s+link(?:ing)?\s+trajectory\b|\bnext\s+link\b", re.IGNORECASE)
+_PROJECT_OBJECT_COUNT_REQUEST = re.compile(
+    r"\b(?:how\s+many|count\s+the)\s+objects?\b.*\bproject\b",
+    re.IGNORECASE,
+)
 _CONFIRM_LINK = re.compile(r"^\s*confirm\s+link\s*$", re.IGNORECASE)
 _CANCEL_LINK = re.compile(r"^\s*cancel\s+link\s*$", re.IGNORECASE)
 _CONFIRM_LINK = re.compile(r"^\s*confirm\s+link\s*$", re.IGNORECASE)
@@ -248,6 +252,11 @@ def _merge_data_request(
 
     if not requires_object_id:
         _pending_data_request = None
+        if _data_value(original_message, "project") is None:
+            return (
+                f"{original_message} in project ID {context['project_id']}",
+                None,
+            )
         return original_message, None
 
     original_project_id = _data_value(original_message, "project")
@@ -573,7 +582,10 @@ def agent_request(request: AgentRequest):
 
         # Step 1: Handle obvious casual messages locally; route everything
         # else through Claude's existing classification flow.
-        if fast_chat_response is not None:
+        if _PROJECT_OBJECT_COUNT_REQUEST.search(request.message):
+            agent_type, chat_response = "DATA", ""
+            logger.info("Project object-count DATA fast path selected")
+        elif fast_chat_response is not None:
             agent_type, chat_response = "CHAT", fast_chat_response
             logger.info("Simple chat fast path selected")
         elif pending_answer:
@@ -588,6 +600,7 @@ def agent_request(request: AgentRequest):
                 request.message,
                 pending_context=pending_text,
                 conversation_history=_recent_conversation,
+                project_id=request.project_id,
             )
 
         logger.info("Selected agent: %s", agent_type)

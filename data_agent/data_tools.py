@@ -2,6 +2,19 @@
 from data_agent.data_client import api_request
 
 
+def get_project_object_count(project_id: int):
+    """Return the number of objects in an APT project."""
+    result = api_request(
+        method="GET",
+        endpoint=f"/api/v1/videos/{project_id}/unique-ids/",
+    )
+    objects = result["data"].get("objects", [])
+    return {
+        "project_id": project_id,
+        "object_count": len(objects),
+    }
+
+
 
 def get_unique_ids(
     project_id: int,

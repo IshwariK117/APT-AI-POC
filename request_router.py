@@ -52,6 +52,8 @@ them. Examples:
 
 Treat explicit APT data requests as DATA even when all parameters are
 already present. Examples:
+- "How many objects are in this project?" -> DATA
+- "Count the objects in the current project." -> DATA
 - "Retrieve the object list for project ID 27." -> DATA
 - "Show Object ID 0 details in project 21." -> DATA
 - "Show start frame, end frame and trajectory length of Object ID 0
@@ -93,6 +95,7 @@ def route_request(
     user_message: str,
     pending_context: str | None = None,
     conversation_history: list[dict[str, str]] | None = None,
+    project_id: int | None = None,
 ):
     """Classify an agent request or return the router's natural chat reply."""
 
@@ -104,6 +107,12 @@ def route_request(
             "Pending request context:\n"
             f"{pending_context}\n\n"
             f"New user message:\n{user_message}"
+        )
+    if project_id is not None:
+        context = (
+            "Active project context is available as project_id="
+            f"{project_id}. Use it for project-level APT data requests.\n\n"
+            f"{context}"
         )
 
     messages = list(conversation_history or [])[-6:]

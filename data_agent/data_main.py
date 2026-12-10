@@ -9,6 +9,7 @@ from data_agent.data_tools import (
     find_project_trajectory_gaps,
     find_trajectory_gaps,
     get_next_link_candidates,
+    get_project_object_count,
     get_trajectory_clip_suggestions,
     get_unique_ids,
     get_trajectory_info,
@@ -47,6 +48,9 @@ RULES:
 14. Use only explicitly provided tools and respect their parameters.
 
 TOOL SELECTION:
+- Project-level object counts, such as "How many objects are in this project?":
+  use get_project_object_count. The active project ID supplied by the request
+  handler is sufficient; do not ask for an object ID.
 - General object/trajectory information: get_unique_ids.
 - General linking-suggestion, next-link, or "which object should I link
   next" requests: use get_next_link_candidates with project_id and
@@ -105,6 +109,21 @@ Only report findings supported by actual tool results.
 
 
 DATA_TOOLS = [
+    {
+        "name": "get_project_object_count",
+        "description": (
+            "Count the objects in an APT project using the existing project "
+            "object API. Requires only project_id; do not request object_id "
+            "for a project-level count."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "integer", "description": "APT project ID"},
+            },
+            "required": ["project_id"],
+        },
+    },
     {
         "name": "get_trajectory_clip_suggestions",
         "description": (
@@ -455,6 +474,7 @@ def execute_data_tool(name, arguments):
     """Execute only explicitly allowed read-only data tools."""
 
     tool_functions = {
+        "get_project_object_count": get_project_object_count,
         "get_unique_ids": get_unique_ids,
         "get_trajectory_info": get_trajectory_info,
         "get_frame_info": get_frame_info,
