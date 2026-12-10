@@ -474,7 +474,7 @@ def execute_data_tool(name, arguments):
     return function(**arguments)
 
 
-def ask_data_agent(user_request: str) -> str:
+def ask_data_agent(user_request: str, return_metadata: bool = False):
     """Process a user request using the read-only Data Agent."""
 
     logger.info("New Data Agent request received")
@@ -490,6 +490,7 @@ def ask_data_agent(user_request: str) -> str:
     ]
 
     total_tool_calls = 0
+    next_link_results = []
 
     for iteration in range(MAX_TOOL_ITERATIONS):
 
@@ -514,7 +515,13 @@ def ask_data_agent(user_request: str) -> str:
 
         if response.stop_reason != "tool_use":
             logger.info("Data Agent request completed")
-            return get_response_text(response) or "Request completed."
+            text = get_response_text(response) or "Request completed."
+            if return_metadata:
+                return {
+                    "text": text,
+                    "next_link_results": next_link_results,
+                }
+            return text
 
         tool_results = []
 
@@ -536,6 +543,8 @@ def ask_data_agent(user_request: str) -> str:
                         block.name,
                         block.input,
                     )
+                    if block.name == "get_next_link_candidates":
+                        next_link_results.append(result)
                     result = json.dumps(result, default=str)
                     is_error = False
 

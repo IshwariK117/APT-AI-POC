@@ -68,9 +68,9 @@ def prepare_link_action(project_id, object_1_id, object_2_id):
     })
 
 
-def execute_confirmed_link():
+def execute_confirmed_link(action_id=None):
     logger.info("Confirmed link execution requested")
-    action = claim_link_action()
+    action = claim_link_action(action_id)
     if action is None:
         raise ValueError("There is no active, unexpired link confirmation.")
 

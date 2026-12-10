@@ -1,6 +1,7 @@
 
 import logging
 import re
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,9 +31,13 @@ logger = logging.getLogger(__name__)
 
 _pending_data_request: dict[str, object] | None = None
 _pending_link_request: dict[str, object] | None = None
+_pending_candidate_selection: dict[str, object] | None = None
 _recent_conversation: list[dict[str, str]] = []
 
 _LINK_REQUEST = re.compile(r"\b(?:link|merge|join)\b", re.IGNORECASE)
+_NEXT_LINK_REQUEST = re.compile(r"\bnext\s+link(?:ing)?\s+trajectory\b|\bnext\s+link\b", re.IGNORECASE)
+_CONFIRM_LINK = re.compile(r"^\s*confirm\s+link\s*$", re.IGNORECASE)
+_CANCEL_LINK = re.compile(r"^\s*cancel\s+link\s*$", re.IGNORECASE)
 _CONFIRM_LINK = re.compile(r"^\s*confirm\s+link\s*$", re.IGNORECASE)
 _CANCEL_LINK = re.compile(r"^\s*cancel\s+link\s*$", re.IGNORECASE)
 
@@ -76,9 +81,11 @@ def _link_request_ids(message: str) -> tuple[int | None, int | None, int | None]
     )
 
 
-def _merge_link_request(message: str):
+def _merge_link_request(message: str, default_project_id: int | None = None):
     global _pending_link_request
     project_id, object_1_id, object_2_id = _link_request_ids(message)
+    if project_id is None:
+        project_id = default_project_id
     pending = _pending_link_request
     if pending is not None:
         if project_id is None:
@@ -158,6 +165,7 @@ def _requires_object_id(message: str, object_id: int | None) -> bool:
 def _merge_data_request(
     message: str,
     start_new: bool = False,
+    default_project_id: int | None = None,
 ) -> tuple[str, str | None]:
     """Merge explicit IDs into the small pending DATA context.
 
@@ -168,7 +176,13 @@ def _merge_data_request(
     global _pending_data_request
 
     object_id = _data_value(message, "object")
-    project_id = _data_value(message, "project")
+    explicit_project_id = _data_value(message, "project")
+    # An explicit ID in the message always wins over frontend context.
+    project_id = (
+        explicit_project_id
+        if explicit_project_id is not None
+        else default_project_id
+    )
 
     # Some APT requests refer to the object using a standalone "ID N".
     # Exclude the ID that belongs to an explicit project expression.
@@ -215,6 +229,8 @@ def _merge_data_request(
     context = _pending_data_request
     if context is None:
         return message, None
+
+    logger.info("Pending DATA request after merge: %s", context)
 
     original_message = str(context["message"])
     missing_project = context.get("project_id") is None
@@ -272,11 +288,111 @@ app.add_middleware(
 
 class AgentRequest(BaseModel):
     message: str
+    project_id: int | None = None
+
+
+class LinkActionRequest(BaseModel):
+    action_id: str
+
+
+class CandidateSelectionRequest(BaseModel):
+    selection_id: str
+    candidate_id: int
+
+
+def _confirmation_payload(action):
+    return {
+        key: action[key]
+        for key in (
+            "action_id", "project_id", "object_1_id", "object_1_start",
+            "object_1_end", "object_2_id", "object_2_start", "object_2_end",
+        )
+    }
+
+
+def _link_success_text(verified, action):
+    text = (
+        f"Objects linked successfully. Object ID {action['object_2_id']} "
+        f"was linked into surviving Object ID {action['object_1_id']} "
+        f"in Project {action['project_id']}."
+    )
+    return text + (
+        " Updated object information was verified successfully."
+        if verified else
+        " The link succeeded, but updated information could not be verified."
+    )
+
+
+@app.post("/agent/link/confirm")
+def confirm_link(request: LinkActionRequest):
+    if get_pending_link_action(request.action_id) is None:
+        return {"success": False, "action_type": "link_error", "response": "This link confirmation is expired or no longer available."}
+    try:
+        _, verified, action = execute_confirmed_link(request.action_id)
+        response = _link_success_text(verified, action)
+    except LinkBackendError as error:
+        response = f"The link was not performed: {error}"
+    except Exception:
+        logger.exception("Confirmed link execution failed")
+        response = "The link could not be completed. No success was reported."
+    finally:
+        cancel_link_action(request.action_id)
+    return {"success": True, "action_type": "link_result", "response": response}
+
+
+@app.post("/agent/link/cancel")
+def cancel_link(request: LinkActionRequest):
+    if not cancel_link_action(request.action_id):
+        return {"success": False, "action_type": "link_error", "response": "This link confirmation is expired or no longer available."}
+    return {"success": True, "action_type": "link_cancelled", "response": "The pending link operation was cancelled."}
+
+
+@app.post("/agent/link/select")
+def select_link_candidate(request: CandidateSelectionRequest):
+    global _pending_candidate_selection
+    selection = _pending_candidate_selection
+    if selection is None or selection["selection_id"] != request.selection_id:
+        return {"success": False, "action_type": "link_error", "response": "This candidate selection is no longer available."}
+
+    candidates = selection["candidates"]
+    candidate = next(
+        (item for item in candidates if item.get("object_id") == request.candidate_id),
+        None,
+    )
+    if candidate is None:
+        return {"success": False, "action_type": "link_error", "response": "That candidate is not available for this request."}
+
+    try:
+        action = prepare_link_action(
+            selection["project_id"],
+            selection["source_object_id"],
+            request.candidate_id,
+        )
+    except LinkPrevalidationError as error:
+        return {"success": False, "action_type": "link_error", "response": f"The selected link is not allowed: {error}"}
+    except ValueError as error:
+        return {"success": False, "action_type": "link_error", "response": f"The selected link cannot be prepared: {error}"}
+
+    _pending_candidate_selection = None
+    response = (
+        f"Do you want to link Object {request.candidate_id} into "
+        f"Object {selection['source_object_id']}?\n\n"
+        f"- Project ID: {selection['project_id']}\n"
+        f"- Existing object end frame: {selection['source_end_frame']}\n"
+        f"- Suggested object start frame: {candidate.get('start_frame')}\n"
+        f"- Coordinate distance: {candidate.get('coordinate_distance', candidate.get('distance'))}"
+    )
+    return {
+        "success": True,
+        "action_type": "confirmation_required",
+        "response": response,
+        "action": _confirmation_payload(action),
+    }
 
 
 @app.post("/agent/request")
 def agent_request(request: AgentRequest):
-    global _pending_data_request, _pending_link_request, _recent_conversation
+    global _pending_data_request, _pending_link_request, _pending_candidate_selection, _recent_conversation
 
     if not request.message.strip():
         raise HTTPException(
@@ -286,6 +402,9 @@ def agent_request(request: AgentRequest):
 
     try:
         logger.info("Received frontend agent request")
+        logger.info("Incoming project context | project_id=%s", request.project_id)
+        link_confirmation_action = None
+        candidate_selection = None
 
         pending_link = get_pending_link_action()
         if (
@@ -300,6 +419,7 @@ def agent_request(request: AgentRequest):
             pending_link = None
 
         if pending_link is not None:
+            confirmation_action = None
             if _CONFIRM_LINK.fullmatch(request.message):
                 logger.info(
                     "Link confirmation received | action_id=%s | project_id=%s | "
@@ -344,6 +464,7 @@ def agent_request(request: AgentRequest):
                     pending_link["action_id"], pending_link["project_id"],
                 )
                 response = format_link_preview(pending_link)
+                confirmation_action = pending_link
                 agent_type = "DATA"
 
             _recent_conversation.extend([
@@ -352,11 +473,17 @@ def agent_request(request: AgentRequest):
             ])
             _recent_conversation = _recent_conversation[-6:]
             logger.info("Final agent response returned | agent=%s", agent_type)
-            return {
+            result_payload = {
                 "success": True,
                 "agent": agent_type,
                 "response": response,
             }
+            if confirmation_action is not None:
+                result_payload["action_type"] = "confirmation_required"
+                result_payload["action"] = _confirmation_payload(confirmation_action)
+            else:
+                result_payload["action_type"] = "link_result"
+            return result_payload
 
         is_new_link_request = bool(_LINK_REQUEST.search(request.message))
         if is_new_link_request or _pending_link_request is not None:
@@ -365,12 +492,16 @@ def agent_request(request: AgentRequest):
                 # A complete new link request must never inherit IDs from a
                 # previously rejected or incomplete link request.
                 _pending_link_request = None
-            project_id, object_1_id, object_2_id = _merge_link_request(request.message)
+            project_id, object_1_id, object_2_id = _merge_link_request(
+                request.message,
+                default_project_id=request.project_id,
+            )
             logger.info(
                 "Link request identifiers extracted | project_id=%s | object_1_id=%s | object_2_id=%s",
                 project_id, object_1_id, object_2_id,
             )
             missing = []
+            action = None
             if project_id is None:
                 missing.append("Project ID")
             if object_1_id is None or object_2_id is None:
@@ -398,7 +529,6 @@ def agent_request(request: AgentRequest):
                         "No changes have been made to the project."
                     )
                     agent_type = "DATA"
-                    action = None
                 except ValueError as error:
                     _pending_link_request = None
                     logger.info("Link rejected before confirmation | error=%s", error)
@@ -414,6 +544,8 @@ def agent_request(request: AgentRequest):
                         action["action_id"], project_id, object_1_id, object_2_id,
                     )
                     agent_type = "DATA"
+                if action is not None:
+                    link_confirmation_action = action
 
             _recent_conversation.extend([
                 {"role": "user", "content": request.message[:2000]},
@@ -421,11 +553,15 @@ def agent_request(request: AgentRequest):
             ])
             _recent_conversation = _recent_conversation[-6:]
             logger.info("Final agent response returned | agent=%s", agent_type)
-            return {
+            result_payload = {
                 "success": True,
                 "agent": agent_type,
                 "response": response,
             }
+            if link_confirmation_action is not None:
+                result_payload["action_type"] = "confirmation_required"
+                result_payload["action"] = _confirmation_payload(link_confirmation_action)
+            return result_payload
 
         # A numeric answer to a pending parameter question is deterministic.
         pending_answer = (
@@ -472,10 +608,18 @@ def agent_request(request: AgentRequest):
             data_request, missing_parameter = _merge_data_request(
                 request.message,
                 start_new=not pending_answer,
+                default_project_id=request.project_id,
             )
             logger.info(
-                "Merged DATA request | data_request=%s | missing_parameter=%s",
+                "Merged DATA request | data_request=%s | resolved_project_id=%s | missing_parameter=%s",
                 data_request,
+                _data_value(data_request, "project")
+                if _data_value(data_request, "project") is not None
+                else (
+                    _pending_data_request.get("project_id")
+                    if _pending_data_request is not None
+                    else request.project_id
+                ),
                 missing_parameter,
             )
 
@@ -487,7 +631,67 @@ def agent_request(request: AgentRequest):
                 )
             else:
                 logger.info("Calling ask_data_agent()")
-                response = ask_data_agent(data_request)
+                wants_next_link = _NEXT_LINK_REQUEST.search(data_request) is not None
+                data_result = ask_data_agent(
+                    data_request,
+                    return_metadata=wants_next_link,
+                )
+                if wants_next_link and isinstance(data_result, dict):
+                    response = data_result["text"]
+                    project_id = _data_value(data_request, "project")
+                    candidates = [
+                        candidate
+                        for result in data_result["next_link_results"]
+                        for candidate in result.get("candidates", [])
+                    ]
+                    if len(candidates) == 1:
+                        result = data_result["next_link_results"][0]
+                        source_id = result.get("source_object_id")
+                        candidate_id = candidates[0].get("object_id")
+                        if project_id is not None and source_id is not None and candidate_id is not None:
+                            try:
+                                link_confirmation_action = prepare_link_action(
+                                    project_id, source_id, candidate_id
+                                )
+                            except (ValueError, LinkPrevalidationError) as error:
+                                logger.info(
+                                    "Next-link candidate not linkable | project_id=%s | "
+                                    "source_object_id=%s | candidate_object_id=%s | reason=%s",
+                                    project_id, source_id, candidate_id, error,
+                                )
+                            else:
+                                response += (
+                                    f"\n\nDo you want to link Object {candidate_id} "
+                                    f"into Object {source_id}?\n\n"
+                                    f"- Project ID: {project_id}\n"
+                                    f"- Existing object end frame: {result.get('source_end_frame')}\n"
+                                    f"- Suggested object start frame: {candidates[0].get('start_frame')}\n"
+                                    f"- Coordinate distance: {candidates[0].get('coordinate_distance', candidates[0].get('distance'))}"
+                                )
+                    elif len(candidates) > 1:
+                        result = data_result["next_link_results"][0]
+                        selection_id = str(uuid4())
+                        _pending_candidate_selection = {
+                            "selection_id": selection_id,
+                            "project_id": project_id,
+                            "source_object_id": result.get("source_object_id"),
+                            "source_end_frame": result.get("source_end_frame"),
+                            "candidates": candidates,
+                        }
+                        candidate_selection = {
+                            "selection_id": selection_id,
+                            "project_id": project_id,
+                            "source_object_id": result.get("source_object_id"),
+                            "source_end_frame": result.get("source_end_frame"),
+                            "candidates": candidates,
+                        }
+                        logger.info(
+                            "Multiple next-link candidates found; selection required | "
+                            "selection_id=%s | count=%s",
+                            selection_id, len(candidates),
+                        )
+                else:
+                    response = data_result
 
         elif agent_type == "BOTH":
 
@@ -509,11 +713,18 @@ def agent_request(request: AgentRequest):
 
         logger.info("Final agent response returned | agent=%s", agent_type)
 
-        return {
+        result_payload = {
             "success": True,
             "agent": agent_type,
             "response": response,
         }
+        if link_confirmation_action is not None:
+            result_payload["action_type"] = "confirmation_required"
+            result_payload["action"] = _confirmation_payload(link_confirmation_action)
+        elif candidate_selection is not None:
+            result_payload["action_type"] = "candidate_selection_required"
+            result_payload["candidate_selection"] = candidate_selection
+        return result_payload
 
     except Exception:
         logger.exception("Agent request failed")
