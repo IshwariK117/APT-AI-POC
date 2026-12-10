@@ -1,8 +1,8 @@
-from data_agent.data_tools import get_unique_ids
+from data_agent.data_tools import find_project_trajectory_gaps, find_trajectory_gaps, get_unique_ids
 import logging
 
-from .confirmation import claim_link_action, create_link_action
-from .write_client import link_objects
+from .confirmation import claim_link_action, create_interpolation_action, create_link_action
+from .write_client import interpolate_all_trajectories, link_objects
 
 
 logger = logging.getLogger(__name__)
@@ -99,3 +99,34 @@ def execute_confirmed_link(action_id=None):
         action["project_id"], action["object_1_id"], verified,
     )
     return result, verified, action
+
+
+def prepare_interpolation_action(project_id, object_id, gap_count):
+    if gap_count < 1:
+        raise ValueError("No missing trajectory gaps were found.")
+    return create_interpolation_action({
+        "project_id": project_id,
+        "object_id": object_id,
+        "object_ids": [object_id] if object_id is not None else None,
+        "gap_count": gap_count,
+    })
+
+
+def execute_confirmed_interpolation(action_id=None):
+    action = claim_link_action(action_id)
+    if action is None or action.get("action_kind") != "interpolation":
+        raise ValueError("There is no active, unexpired interpolation confirmation.")
+    result = interpolate_all_trajectories(action["project_id"], action.get("object_ids"))
+    remaining = None
+    try:
+        if action.get("object_id") is not None:
+            remaining = len(find_trajectory_gaps(
+                action["project_id"], action["object_id"]).get("gaps", []))
+        else:
+            remaining = sum(
+                len(item.get("gaps", []))
+                for item in find_project_trajectory_gaps(action["project_id"]).get("objects", [])
+            )
+    except Exception:
+        logger.exception("Post-interpolation verification failed")
+    return result, action, remaining

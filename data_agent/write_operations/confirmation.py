@@ -24,13 +24,33 @@ def create_link_action(payload):
     }
     with _lock:
         _pending_action = action
-    logger.info(
-        "Link confirmation preview created | action_id=%s | project_id=%s | "
-        "object_1_id=%s | object_2_id=%s",
-        action["action_id"], action["project_id"],
-        action["object_1_id"], action["object_2_id"],
-    )
+    if action.get("action_kind") == "interpolation":
+        logger.info(
+            "Interpolation confirmation preview created | action_id=%s | project_id=%s",
+            action["action_id"], action["project_id"],
+        )
+    else:
+        logger.info(
+            "Link confirmation preview created | action_id=%s | project_id=%s | "
+            "object_1_id=%s | object_2_id=%s",
+            action["action_id"], action["project_id"],
+            action["object_1_id"], action["object_2_id"],
+        )
     return action
+
+
+def create_interpolation_action(payload):
+    return create_link_action({**payload, "action_kind": "interpolation"})
+
+
+def format_interpolation_preview(action):
+    scope = f"Object ID {action['object_id']}" if action.get("object_id") is not None else "all objects"
+    return (
+        f"I found {action['gap_count']} missing trajectory gap(s) for {scope} "
+        f"in Project {action['project_id']}.\n\n"
+        "Filling these gaps will modify project data and create an undoable "
+        "backend operation.\n\nDo you want to fill the missing trajectory gaps?"
+    )
 
 
 def get_pending_link_action(action_id=None):
@@ -61,10 +81,9 @@ def claim_link_action(action_id=None):
         action["status"] = "executing"
         _pending_action = action
         logger.info(
-            "Pending link action claimed | action_id=%s | project_id=%s | "
-            "object_1_id=%s | object_2_id=%s",
+            "Pending action claimed | action_id=%s | project_id=%s | kind=%s",
             action["action_id"], action["project_id"],
-            action["object_1_id"], action["object_2_id"],
+            action.get("action_kind", "link"),
         )
         return action
 

@@ -511,6 +511,7 @@ def ask_data_agent(user_request: str, return_metadata: bool = False):
 
     total_tool_calls = 0
     next_link_results = []
+    gap_results = []
 
     for iteration in range(MAX_TOOL_ITERATIONS):
 
@@ -540,6 +541,7 @@ def ask_data_agent(user_request: str, return_metadata: bool = False):
                 return {
                     "text": text,
                     "next_link_results": next_link_results,
+                    "gap_results": gap_results,
                 }
             return text
 
@@ -565,6 +567,8 @@ def ask_data_agent(user_request: str, return_metadata: bool = False):
                     )
                     if block.name == "get_next_link_candidates":
                         next_link_results.append(result)
+                    if block.name in {"find_trajectory_gaps", "find_project_trajectory_gaps"}:
+                        gap_results.append({"tool": block.name, "data": result})
                     result = json.dumps(result, default=str)
                     is_error = False
 

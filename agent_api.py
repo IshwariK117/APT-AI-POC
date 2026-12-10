@@ -12,13 +12,16 @@ from request_router import route_request
 from data_agent.data_main import ask_data_agent
 from data_agent.write_operations.confirmation import (
     cancel_link_action,
+    format_interpolation_preview,
     format_link_preview,
     get_pending_link_action,
 )
 from data_agent.write_operations.write_executor import (
     LinkPrevalidationError,
     execute_confirmed_link,
+    execute_confirmed_interpolation,
     prepare_link_action,
+    prepare_interpolation_action,
 )
 from data_agent.write_operations.write_client import LinkBackendError
 
@@ -40,6 +43,7 @@ _PROJECT_OBJECT_COUNT_REQUEST = re.compile(
     r"\b(?:how\s+many|count\s+the)\s+objects?\b.*\bproject\b",
     re.IGNORECASE,
 )
+_GAP_REQUEST = re.compile(r"\b(?:missing\s+frames?|gaps?)\b", re.IGNORECASE)
 _CONFIRM_LINK = re.compile(r"^\s*confirm\s+link\s*$", re.IGNORECASE)
 _CANCEL_LINK = re.compile(r"^\s*cancel\s+link\s*$", re.IGNORECASE)
 _CONFIRM_LINK = re.compile(r"^\s*confirm\s+link\s*$", re.IGNORECASE)
@@ -309,14 +313,42 @@ class CandidateSelectionRequest(BaseModel):
     candidate_id: int
 
 
+@app.post("/agent/interpolation/confirm")
+def confirm_interpolation(request: LinkActionRequest):
+    if get_pending_link_action(request.action_id) is None:
+        return {"success": False, "action_type": "write_error", "response": "This interpolation confirmation is expired or unavailable."}
+    try:
+        result, action, remaining = execute_confirmed_interpolation(request.action_id)
+        response = f"Filled missing trajectory gaps for Project {action['project_id']}."
+        if remaining is None:
+            response += " The result could not be verified."
+        elif remaining == 0:
+            response += " Verified: no missing trajectory gaps remain."
+        else:
+            response += f" Verification found {remaining} gap(s) still remaining."
+    except Exception as error:
+        logger.exception("Confirmed interpolation failed")
+        response = f"The trajectory gaps could not be filled: {error}"
+    finally:
+        cancel_link_action(request.action_id)
+    return {"success": True, "action_type": "write_result", "response": response}
+
+
 def _confirmation_payload(action):
-    return {
-        key: action[key]
-        for key in (
-            "action_id", "project_id", "object_1_id", "object_1_start",
-            "object_1_end", "object_2_id", "object_2_start", "object_2_end",
-        )
+    payload = {
+        "action_id": action["action_id"],
+        "project_id": action["project_id"],
     }
+    for key in (
+            "object_1_id", "object_1_start",
+            "object_1_end", "object_2_id", "object_2_start", "object_2_end",
+            "action_kind", "object_id", "gap_count",
+        ):
+        if key in action:
+            payload[key] = action[key]
+    if "action_kind" in action:
+        payload["action_kind"] = action["action_kind"]
+    return payload
 
 
 def _link_success_text(verified, action):
@@ -334,7 +366,10 @@ def _link_success_text(verified, action):
 
 @app.post("/agent/link/confirm")
 def confirm_link(request: LinkActionRequest):
-    if get_pending_link_action(request.action_id) is None:
+    pending = get_pending_link_action(request.action_id)
+    if pending is not None and pending.get("action_kind") == "interpolation":
+        return confirm_interpolation(request)
+    if pending is None:
         return {"success": False, "action_type": "link_error", "response": "This link confirmation is expired or no longer available."}
     try:
         _, verified, action = execute_confirmed_link(request.action_id)
@@ -351,9 +386,11 @@ def confirm_link(request: LinkActionRequest):
 
 @app.post("/agent/link/cancel")
 def cancel_link(request: LinkActionRequest):
+    pending = get_pending_link_action(request.action_id)
+    kind = "interpolation" if pending and pending.get("action_kind") == "interpolation" else "link"
     if not cancel_link_action(request.action_id):
         return {"success": False, "action_type": "link_error", "response": "This link confirmation is expired or no longer available."}
-    return {"success": True, "action_type": "link_cancelled", "response": "The pending link operation was cancelled."}
+    return {"success": True, "action_type": "link_cancelled", "response": f"The pending {kind} operation was cancelled."}
 
 
 @app.post("/agent/link/select")
@@ -472,7 +509,11 @@ def agent_request(request: AgentRequest):
                     "Link confirmation still pending | action_id=%s | project_id=%s",
                     pending_link["action_id"], pending_link["project_id"],
                 )
-                response = format_link_preview(pending_link)
+                response = (
+                    format_interpolation_preview(pending_link)
+                    if pending_link.get("action_kind") == "interpolation"
+                    else format_link_preview(pending_link)
+                )
                 confirmation_action = pending_link
                 agent_type = "DATA"
 
@@ -645,9 +686,10 @@ def agent_request(request: AgentRequest):
             else:
                 logger.info("Calling ask_data_agent()")
                 wants_next_link = _NEXT_LINK_REQUEST.search(data_request) is not None
+                wants_gap_action = _GAP_REQUEST.search(data_request) is not None
                 data_result = ask_data_agent(
                     data_request,
-                    return_metadata=wants_next_link,
+                    return_metadata=wants_next_link or wants_gap_action,
                 )
                 if wants_next_link and isinstance(data_result, dict):
                     response = data_result["text"]
@@ -703,6 +745,33 @@ def agent_request(request: AgentRequest):
                             "selection_id=%s | count=%s",
                             selection_id, len(candidates),
                         )
+                elif wants_gap_action and isinstance(data_result, dict):
+                    response = data_result["text"]
+                    gap_count = 0
+                    object_id = None
+                    for gap_result in data_result["gap_results"]:
+                        data = gap_result["data"]
+                        if gap_result["tool"] == "find_trajectory_gaps":
+                            object_id = data.get("object_id")
+                            gap_count += len(data.get("gaps", []))
+                        else:
+                            gap_count += sum(
+                                len(item.get("gaps", []))
+                                for item in data.get("objects", [])
+                            )
+                    if gap_count:
+                        project_id = _data_value(data_request, "project")
+                        if project_id is None:
+                            project_id = (
+                                data_result["gap_results"][0]["data"].get("project_id")
+                                or (_pending_data_request or {}).get("project_id")
+                                or request.project_id
+                            )
+                        if project_id is not None:
+                            link_confirmation_action = prepare_interpolation_action(
+                                project_id, object_id, gap_count
+                            )
+                            response += "\n\n" + format_interpolation_preview(link_confirmation_action)
                 else:
                     response = data_result
 
@@ -732,8 +801,19 @@ def agent_request(request: AgentRequest):
             "response": response,
         }
         if link_confirmation_action is not None:
-            result_payload["action_type"] = "confirmation_required"
+            result_payload["action_type"] = (
+                "interpolation_confirmation_required"
+                if link_confirmation_action.get("action_kind") == "interpolation"
+                else "confirmation_required"
+            )
             result_payload["action"] = _confirmation_payload(link_confirmation_action)
+            logger.info(
+                "Structured write confirmation response | action_type=%s | "
+                "action_id=%s | project_id=%s",
+                result_payload["action_type"],
+                link_confirmation_action["action_id"],
+                link_confirmation_action["project_id"],
+            )
         elif candidate_selection is not None:
             result_payload["action_type"] = "candidate_selection_required"
             result_payload["candidate_selection"] = candidate_selection

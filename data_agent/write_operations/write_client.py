@@ -44,3 +44,21 @@ def link_objects(project_id, payload):
         project_id, result.get("status"), result.get("status") == "success",
     )
     return result
+
+
+def interpolate_all_trajectories(project_id, object_ids=None):
+    payload = {} if object_ids is None else {"object_ids": object_ids}
+    logger.info(
+        "Interpolation backend POST starting | project_id=%s | object_ids=%s",
+        project_id, object_ids,
+    )
+    result = api_request(
+        method="POST",
+        endpoint=f"/api/v1/videos/{project_id}/interpolate-all-trajectories/",
+        json=payload,
+    )
+    logger.info(
+        "Interpolation backend response received | project_id=%s | status=%s",
+        project_id, result.get("status"),
+    )
+    return result
