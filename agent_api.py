@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from api_key_routes import router as api_key_router
 from main import ask_claude
 from request_router import route_request
 from data_agent.data_main import ask_data_agent
@@ -289,6 +290,7 @@ def _merge_data_request(
 
 
 app = FastAPI(title="APT AI Agent API")
+app.include_router(api_key_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -535,7 +537,11 @@ def agent_request(request: AgentRequest):
                 result_payload["action_type"] = "link_result"
             return result_payload
 
-        is_new_link_request = bool(_LINK_REQUEST.search(request.message))
+        # Gap/report requests can mention "link" while explaining what the
+        # user does *not* want.  Keep those on the DATA path so a request for
+        # the largest trajectory gaps never becomes an incomplete link action.
+        is_gap_request = bool(_GAP_REQUEST.search(request.message))
+        is_new_link_request = bool(_LINK_REQUEST.search(request.message)) and not is_gap_request
         if is_new_link_request or _pending_link_request is not None:
             logger.info("Request identified as LINK operation")
             if is_new_link_request:

@@ -1,6 +1,6 @@
 import logging
 
-from agent_client import client, log_claude_usage
+from agent_client import _get_client, log_claude_usage
 from config import CLAUDE_MODEL
 
 logger = logging.getLogger(__name__)
@@ -118,7 +118,7 @@ def route_request(
     messages = list(conversation_history or [])[-6:]
     messages.append({"role": "user", "content": context})
 
-    response = client.messages.create(
+    response = _get_client().messages.create(
         model=CLAUDE_MODEL,
         max_tokens=120,
         system=ROUTER_INSTRUCTIONS,

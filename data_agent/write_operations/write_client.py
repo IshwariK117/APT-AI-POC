@@ -56,6 +56,7 @@ def interpolate_all_trajectories(project_id, object_ids=None):
         method="POST",
         endpoint=f"/api/v1/videos/{project_id}/interpolate-all-trajectories/",
         json=payload,
+        timeout=(10, 120),
     )
     logger.info(
         "Interpolation backend response received | project_id=%s | status=%s",

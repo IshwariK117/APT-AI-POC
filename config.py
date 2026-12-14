@@ -26,9 +26,6 @@ BACKEND_PATH = Path(
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "8192"))
 MAX_TOOL_ITERATIONS = int(os.getenv("MAX_TOOL_ITERATIONS", "8"))
 
-if not ANTHROPIC_API_KEY:
-    raise ValueError("ANTHROPIC_API_KEY is missing from .env")
-
 if not FRONTEND_PATH.is_dir():
     raise ValueError(f"Frontend directory not found: {FRONTEND_PATH}")
 

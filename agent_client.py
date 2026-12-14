@@ -1,11 +1,26 @@
 import logging
+import os
 import anthropic
 
 from config import ANTHROPIC_API_KEY, CLAUDE_MODEL, MAX_TOKENS
 
 logger = logging.getLogger(__name__)
 
-client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+client = None
+
+
+def _get_client():
+    """Create the Anthropic client only when an agent request needs it."""
+    global client
+    if client is None:
+        api_key = os.getenv("ANTHROPIC_API_KEY") or ANTHROPIC_API_KEY
+        if not api_key:
+            raise RuntimeError(
+                "ANTHROPIC_API_KEY is not configured. "
+                "Configure it through the API-key endpoint first."
+            )
+        client = anthropic.Anthropic(api_key=api_key)
+    return client
 
 
 def log_claude_usage(response, purpose):
@@ -58,7 +73,7 @@ def send_message(
         }
     ]
 
-    response = client.messages.create(
+    response = _get_client().messages.create(
         model=CLAUDE_MODEL,
         max_tokens=MAX_TOKENS,
         system=system,
