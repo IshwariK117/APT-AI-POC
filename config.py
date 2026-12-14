@@ -23,7 +23,7 @@ BACKEND_PATH = Path(
     )
 ).resolve()
 
-MAX_TOKENS = int(os.getenv("MAX_TOKENS", "4096"))
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", "8192"))
 MAX_TOOL_ITERATIONS = int(os.getenv("MAX_TOOL_ITERATIONS", "8"))
 
 if not ANTHROPIC_API_KEY:

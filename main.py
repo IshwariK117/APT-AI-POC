@@ -13,7 +13,7 @@ from config import MAX_TOOL_ITERATIONS
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_CALLS = 15
-MAX_READ_ONLY_TOOL_CALLS = 5
+MAX_READ_ONLY_TOOL_CALLS = 8
 
 READ_ONLY_TOOLS = {
     "list_files",
