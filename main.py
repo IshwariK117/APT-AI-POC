@@ -71,26 +71,34 @@ def build_creation_response(create_blocks, tool_results):
             route_folder = path_parts[2]
             route = "/" + "/".join(path_parts[2:-1])
 
-    response_lines = [
-        "Implemented the requested feature.",
-        "",
-        "- Created: " + ", ".join(created_paths),
-        "- Testing: Not tested.",
-    ]
-
+    preview_url = None
+    preview_title = None
     if route and route_folder:
         feature_name = re.sub(
             r"[^a-zA-Z0-9]+",
             " ",
             route_folder.removeprefix("ai_generated_"),
         ).strip().title()
-        response_lines.extend([
+        response_lines = [
+            "Page generated successfully!",
             "",
-            f"[Open {feature_name}]"
-            f"(http://localhost:3000{route})",
-        ])
+            f"Your {feature_name} page has been created successfully.",
+        ]
+        preview_url = route
+        preview_title = feature_name
+    else:
+        response_lines = [
+            "Implemented the requested feature.",
+            "",
+            "- Created: " + ", ".join(created_paths),
+            "- Testing: Not tested.",
+        ]
 
-    return "\n".join(response_lines)
+    return {
+        "text": "\n".join(response_lines),
+        "preview_url": preview_url,
+        "preview_title": preview_title,
+    }
 
 
 def get_complete_create_file_blocks(tool_blocks):
@@ -456,7 +464,7 @@ def compact_conversation(
     return updated_messages, progress_summary
 
 
-def ask_claude(user_request):
+def ask_claude(user_request, return_metadata=False):
 
     logger.info("New agent request received")
 
@@ -586,11 +594,12 @@ def ask_claude(user_request):
                 len(complete_create_blocks),
             )
 
-            return (
+            result = (
                 "Claude reached its output limit before completing the "
                 "implementation. No further tool calls were executed; "
                 "no files were created in this attempt."
             )
+            return {"text": result, "preview_url": None, "preview_title": None} if return_metadata else result
 
         if response.stop_reason != "tool_use":
 
@@ -603,9 +612,10 @@ def ask_claude(user_request):
                 total_tool_calls,
             )
 
-            return get_response_text(response) or (
+            result = get_response_text(response) or (
                 "Claude completed without providing a response."
             )
+            return {"text": result, "preview_url": None, "preview_title": None} if return_metadata else result
 
         tool_blocks = [
             block
@@ -799,7 +809,7 @@ def ask_claude(user_request):
                     "All requested files created successfully; "
                     "skipping final Claude response call",
                 )
-                return final_response
+                return final_response if return_metadata else final_response["text"]
 
         messages.append({
             "role": "user",
@@ -820,7 +830,8 @@ def ask_claude(user_request):
         total_tool_calls,
     )
 
-    return (
+    result = (
         "I reached the maximum number of analysis steps. "
         "Please make the request more specific so I can inspect fewer files."
     )
+    return {"text": result, "preview_url": None, "preview_title": None} if return_metadata else result

@@ -654,6 +654,8 @@ def agent_request(request: AgentRequest):
         logger.info("Pending DATA request: %s", _pending_data_request)
 
         # Step 2: Route to the appropriate agent.
+        preview_url = None
+        preview_title = None
         if agent_type == "CHAT":
 
             response = chat_response or "How can I help you?"
@@ -661,7 +663,10 @@ def agent_request(request: AgentRequest):
         elif agent_type == "CODE":
 
             _pending_data_request = None
-            response = ask_claude(request.message)
+            code_result = ask_claude(request.message, return_metadata=True)
+            response = code_result["text"]
+            preview_url = code_result.get("preview_url")
+            preview_title = code_result.get("preview_title")
 
         elif agent_type == "DATA":
 
@@ -806,6 +811,9 @@ def agent_request(request: AgentRequest):
             "agent": agent_type,
             "response": response,
         }
+        if agent_type == "CODE" and preview_url:
+            result_payload["preview_url"] = preview_url
+            result_payload["preview_title"] = preview_title
         if link_confirmation_action is not None:
             result_payload["action_type"] = (
                 "interpolation_confirmation_required"
