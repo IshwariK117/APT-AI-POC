@@ -8,6 +8,8 @@ from anthropic import Anthropic
 
 
 ENV_NAME = "ANTHROPIC_API_KEY"
+MODEL_ENV_NAME = "CLAUDE_MODEL"
+DEFAULT_MODEL = "claude-sonnet-4-5"
 ENV_PATH = Path(
     os.getenv("AGENT_ENV_FILE", Path(__file__).resolve().parent / ".env")
 )
@@ -20,6 +22,11 @@ def mask_key(value: str) -> str:
 def get_key() -> str | None:
     value = os.getenv(ENV_NAME)
     return value.strip() if value and value.strip() else None
+
+
+def get_model() -> str:
+    value = os.getenv(MODEL_ENV_NAME, DEFAULT_MODEL)
+    return value.strip() or DEFAULT_MODEL
 
 
 def validate_key(value: str) -> None:
@@ -35,17 +42,23 @@ def _read_env() -> list[str]:
         return []
 
 
-def save_key(value: str) -> str:
+def save_key(value: str, model: str | None = None) -> str:
     lines = []
     replaced = False
+    model_replaced = False
     for line in _read_env():
         if line.startswith(f"{ENV_NAME}="):
             lines.append(f"{ENV_NAME}={value}\n")
             replaced = True
+        elif model is not None and line.startswith(f"{MODEL_ENV_NAME}="):
+            lines.append(f"{MODEL_ENV_NAME}={model}\n")
+            model_replaced = True
         else:
             lines.append(line)
     if not replaced:
         lines.append(f"{ENV_NAME}={value}\n")
+    if model is not None and not model_replaced:
+        lines.append(f"{MODEL_ENV_NAME}={model}\n")
 
     ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=ENV_PATH.parent, prefix=".env.")
@@ -59,12 +72,15 @@ def save_key(value: str) -> str:
             os.unlink(temporary)
 
     os.environ[ENV_NAME] = value
+    if model is not None:
+        os.environ[MODEL_ENV_NAME] = model
     return mask_key(value)
 
 
 def remove_key() -> None:
-    lines = [line for line in _read_env() if not line.startswith(f"{ENV_NAME}=")]
+    lines = [line for line in _read_env() if not line.startswith((f"{ENV_NAME}=", f"{MODEL_ENV_NAME}="))]
     if ENV_PATH.exists():
         ENV_PATH.write_text("".join(lines))
         os.chmod(ENV_PATH, 0o600)
     os.environ.pop(ENV_NAME, None)
+    os.environ.pop(MODEL_ENV_NAME, None)

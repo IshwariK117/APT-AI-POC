@@ -23,6 +23,10 @@ def _get_client():
     return client
 
 
+def _get_model():
+    return os.getenv("CLAUDE_MODEL") or CLAUDE_MODEL
+
+
 def log_claude_usage(response, purpose):
     """Log token usage returned by one Claude API response."""
 
@@ -74,7 +78,7 @@ def send_message(
     ]
 
     response = _get_client().messages.create(
-        model=CLAUDE_MODEL,
+        model=_get_model(),
         max_tokens=MAX_TOKENS,
         system=system,
         messages=messages,

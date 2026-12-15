@@ -1,4 +1,5 @@
 import logging
+import os
 
 from agent_client import _get_client, log_claude_usage
 from config import CLAUDE_MODEL
@@ -119,7 +120,7 @@ def route_request(
     messages.append({"role": "user", "content": context})
 
     response = _get_client().messages.create(
-        model=CLAUDE_MODEL,
+        model=os.getenv("CLAUDE_MODEL") or CLAUDE_MODEL,
         max_tokens=120,
         system=ROUTER_INSTRUCTIONS,
         messages=messages,
