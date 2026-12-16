@@ -25,6 +25,7 @@ from data_agent.write_operations.write_executor import (
     prepare_interpolation_action,
 )
 from data_agent.write_operations.write_client import LinkBackendError
+from execution_logs import add_event, attach, new_execution
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,7 +39,11 @@ _pending_link_request: dict[str, object] | None = None
 _pending_candidate_selection: dict[str, object] | None = None
 _recent_conversation: list[dict[str, str]] = []
 
-_LINK_REQUEST = re.compile(r"\b(?:link|merge|join)\b", re.IGNORECASE)
+_LINK_REQUEST = re.compile(
+    r"\b(?:link|merge|join)\s+"
+    r"(?:object|objects|trajectory|trajectories)\b",
+    re.IGNORECASE,
+)
 _NEXT_LINK_REQUEST = re.compile(r"\bnext\s+link(?:ing)?\s+trajectory\b|\bnext\s+link\b", re.IGNORECASE)
 _PROJECT_OBJECT_COUNT_REQUEST = re.compile(
     r"\b(?:how\s+many|count\s+the)\s+objects?\b.*\bproject\b",
@@ -317,8 +322,11 @@ class CandidateSelectionRequest(BaseModel):
 
 @app.post("/agent/interpolation/confirm")
 def confirm_interpolation(request: LinkActionRequest):
+    request_id, execution_log = new_execution()
+    add_event(execution_log, "Confirmation action", "running", action="confirm")
     if get_pending_link_action(request.action_id) is None:
-        return {"success": False, "action_type": "write_error", "response": "This interpolation confirmation is expired or unavailable."}
+        add_event(execution_log, "Confirmation action", "failed", action="confirm")
+        return attach({"success": False, "action_type": "write_error", "response": "This interpolation confirmation is expired or unavailable."}, request_id, execution_log)
     try:
         result, action, remaining = execute_confirmed_interpolation(request.action_id)
         response = f"Filled missing trajectory gaps for Project {action['project_id']}."
@@ -333,7 +341,8 @@ def confirm_interpolation(request: LinkActionRequest):
         response = f"The trajectory gaps could not be filled: {error}"
     finally:
         cancel_link_action(request.action_id)
-    return {"success": True, "action_type": "write_result", "response": response}
+    add_event(execution_log, "Confirmation action", "completed", action="confirm")
+    return attach({"success": True, "action_type": "write_result", "response": response}, request_id, execution_log)
 
 
 def _confirmation_payload(action):
@@ -372,7 +381,9 @@ def confirm_link(request: LinkActionRequest):
     if pending is not None and pending.get("action_kind") == "interpolation":
         return confirm_interpolation(request)
     if pending is None:
-        return {"success": False, "action_type": "link_error", "response": "This link confirmation is expired or no longer available."}
+        request_id, execution_log = new_execution()
+        add_event(execution_log, "Confirmation action", "failed", action="confirm")
+        return attach({"success": False, "action_type": "link_error", "response": "This link confirmation is expired or no longer available."}, request_id, execution_log)
     try:
         _, verified, action = execute_confirmed_link(request.action_id)
         response = _link_success_text(verified, action)
@@ -383,16 +394,21 @@ def confirm_link(request: LinkActionRequest):
         response = "The link could not be completed. No success was reported."
     finally:
         cancel_link_action(request.action_id)
-    return {"success": True, "action_type": "link_result", "response": response}
+    request_id, execution_log = new_execution()
+    add_event(execution_log, "Confirmation action", "completed", action="confirm")
+    return attach({"success": True, "action_type": "link_result", "response": response}, request_id, execution_log)
 
 
 @app.post("/agent/link/cancel")
 def cancel_link(request: LinkActionRequest):
+    request_id, execution_log = new_execution()
     pending = get_pending_link_action(request.action_id)
     kind = "interpolation" if pending and pending.get("action_kind") == "interpolation" else "link"
     if not cancel_link_action(request.action_id):
-        return {"success": False, "action_type": "link_error", "response": "This link confirmation is expired or no longer available."}
-    return {"success": True, "action_type": "link_cancelled", "response": f"The pending {kind} operation was cancelled."}
+        add_event(execution_log, "Confirmation action", "failed", action="cancel")
+        return attach({"success": False, "action_type": "link_error", "response": "This link confirmation is expired or no longer available."}, request_id, execution_log)
+    add_event(execution_log, "Confirmation action", "completed", action="cancel")
+    return attach({"success": True, "action_type": "link_cancelled", "response": f"The pending {kind} operation was cancelled."}, request_id, execution_log)
 
 
 @app.post("/agent/link/select")
@@ -448,6 +464,8 @@ def agent_request(request: AgentRequest):
             detail="Message cannot be empty.",
         )
 
+    request_id, execution_log = new_execution()
+    add_event(execution_log, "Request received", "running")
     try:
         logger.info("Received frontend agent request")
         logger.info("Incoming project context | project_id=%s", request.project_id)
@@ -455,11 +473,13 @@ def agent_request(request: AgentRequest):
         candidate_selection = None
 
         pending_link = get_pending_link_action()
+        is_next_link_request = bool(_NEXT_LINK_REQUEST.search(request.message))
         if (
             pending_link is not None
             and not _CONFIRM_LINK.fullmatch(request.message)
             and not _CANCEL_LINK.fullmatch(request.message)
             and _LINK_REQUEST.search(request.message)
+            and not is_next_link_request
         ):
             # A new link request supersedes any stale pending confirmation.
             logger.info("New link request supersedes pending action")
@@ -498,6 +518,7 @@ def agent_request(request: AgentRequest):
                     else:
                         response += " The link succeeded, but updated information could not be verified."
                 agent_type = "DATA"
+                add_event(execution_log, "Confirmation action", "completed", agent=agent_type, action="confirm")
             elif _CANCEL_LINK.fullmatch(request.message):
                 logger.info(
                     "Link cancellation received | action_id=%s | project_id=%s",
@@ -506,6 +527,7 @@ def agent_request(request: AgentRequest):
                 cancel_link_action()
                 response = "The pending link operation was cancelled."
                 agent_type = "DATA"
+                add_event(execution_log, "Confirmation action", "completed", agent=agent_type, action="cancel")
             else:
                 logger.info(
                     "Link confirmation still pending | action_id=%s | project_id=%s",
@@ -530,6 +552,8 @@ def agent_request(request: AgentRequest):
                 "agent": agent_type,
                 "response": response,
             }
+            add_event(execution_log, "Request completed", "completed", agent=agent_type)
+            attach(result_payload, request_id, execution_log)
             if confirmation_action is not None:
                 result_payload["action_type"] = "confirmation_required"
                 result_payload["action"] = _confirmation_payload(confirmation_action)
@@ -541,7 +565,12 @@ def agent_request(request: AgentRequest):
         # user does *not* want.  Keep those on the DATA path so a request for
         # the largest trajectory gaps never becomes an incomplete link action.
         is_gap_request = bool(_GAP_REQUEST.search(request.message))
-        is_new_link_request = bool(_LINK_REQUEST.search(request.message)) and not is_gap_request
+        is_next_link_request = bool(_NEXT_LINK_REQUEST.search(request.message))
+        is_new_link_request = (
+            bool(_LINK_REQUEST.search(request.message))
+            and not is_gap_request
+            and not is_next_link_request
+        )
         if is_new_link_request or _pending_link_request is not None:
             logger.info("Request identified as LINK operation")
             if is_new_link_request:
@@ -614,6 +643,8 @@ def agent_request(request: AgentRequest):
                 "agent": agent_type,
                 "response": response,
             }
+            add_event(execution_log, "Request completed", "completed", agent=agent_type)
+            attach(result_payload, request_id, execution_log)
             if link_confirmation_action is not None:
                 result_payload["action_type"] = "confirmation_required"
                 result_payload["action"] = _confirmation_payload(link_confirmation_action)
@@ -651,25 +682,28 @@ def agent_request(request: AgentRequest):
             )
 
         logger.info("Selected agent: %s", agent_type)
+        add_event(execution_log, "Agent selected", "completed", agent=agent_type)
         logger.info("Pending DATA request: %s", _pending_data_request)
 
         # Step 2: Route to the appropriate agent.
         preview_url = None
         preview_title = None
         if agent_type == "CHAT":
-
+            add_event(execution_log, "Preparing response", "running", agent="CHAT")
             response = chat_response or "How can I help you?"
+            add_event(execution_log, "Chat response ready", "completed", agent="CHAT")
 
         elif agent_type == "CODE":
-
+            add_event(execution_log, "Generating code", "running", agent="CODE")
             _pending_data_request = None
             code_result = ask_claude(request.message, return_metadata=True)
             response = code_result["text"]
             preview_url = code_result.get("preview_url")
             preview_title = code_result.get("preview_title")
+            add_event(execution_log, "Code generation", "completed", agent="CODE")
 
         elif agent_type == "DATA":
-
+            add_event(execution_log, "Retrieving project data", "running", agent="DATA")
             data_request, missing_parameter = _merge_data_request(
                 request.message,
                 start_new=not pending_answer,
@@ -694,8 +728,10 @@ def agent_request(request: AgentRequest):
                     if missing_parameter == "project"
                     else "Which Object ID should I check?"
                 )
+                add_event(execution_log, "Required information", "completed", agent="DATA")
             else:
                 logger.info("Calling ask_data_agent()")
+                add_event(execution_log, "Data tool execution", "running", agent="DATA", tool="data_agent")
                 wants_next_link = _NEXT_LINK_REQUEST.search(data_request) is not None
                 wants_gap_action = _GAP_REQUEST.search(data_request) is not None
                 data_result = ask_data_agent(
@@ -785,6 +821,7 @@ def agent_request(request: AgentRequest):
                             response += "\n\n" + format_interpolation_preview(link_confirmation_action)
                 else:
                     response = data_result
+                add_event(execution_log, "Data tool execution", "completed", agent="DATA", tool="data_agent")
 
         elif agent_type == "BOTH":
 
@@ -811,6 +848,8 @@ def agent_request(request: AgentRequest):
             "agent": agent_type,
             "response": response,
         }
+        add_event(execution_log, "Request completed", "completed", agent=agent_type)
+        attach(result_payload, request_id, execution_log)
         if agent_type == "CODE" and preview_url:
             result_payload["preview_url"] = preview_url
             result_payload["preview_title"] = preview_title
@@ -835,6 +874,7 @@ def agent_request(request: AgentRequest):
 
     except Exception:
         logger.exception("Agent request failed")
+        add_event(execution_log, "Request failed", "failed")
 
         raise HTTPException(
             status_code=500,

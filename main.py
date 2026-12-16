@@ -23,6 +23,19 @@ READ_ONLY_TOOLS = {
     "read_file_range",
 }
 
+TASK_TYPES = {"CREATE", "MODIFY"}
+
+
+def classify_code_task(user_request):
+    """Classify edit-oriented requests without an additional model call."""
+    if re.search(
+        r"\b(modif(?:y|ying|ied)|update|fix|bug|existing|change|correct|repair)\b",
+        user_request,
+        re.IGNORECASE,
+    ):
+        return "MODIFY"
+    return "CREATE"
+
 
 def get_tool_name(tool):
     if isinstance(tool, dict):
@@ -71,8 +84,67 @@ def build_creation_response(create_blocks, tool_results):
             route_folder = path_parts[2]
             route = "/" + "/".join(path_parts[2:-1])
 
+    # Claude occasionally creates the supporting component but stops before
+    # creating the route wrapper. Complete that mechanical wrapper here so a
+    # generated feature is usable and can be registered in the UI.
+    if not route:
+        component_paths = [
+            block.input.get("relative_path", "")
+            for block in create_blocks
+            if block.input.get("project") == "frontend"
+            and block.input.get("relative_path", "").startswith("src/components/ai_generated_")
+            and block.input.get("relative_path", "").endswith((".tsx", ".jsx"))
+        ]
+        if component_paths:
+            component_path = component_paths[0].replace("\\", "/")
+            parts = component_path.split("/")
+            feature_folder = parts[2]
+            component_file = parts[-1]
+            component_name = Path(component_file).stem
+            # Generated filenames use the required ai_generated_ prefix, but
+            # JSX component identifiers must still be PascalCase.
+            component_alias = re.sub(
+                r"(^|[_-])(.)",
+                lambda match: match.group(2).upper(),
+                component_name,
+            )
+            route_folder = feature_folder
+            route = f"/{route_folder}"
+            route_path = f"src/app/{route_folder}/page.tsx"
+            page_content = (
+                f"import {component_alias} from "
+                f"'@/components/{feature_folder}/{component_file}';\n\n"
+                f"export default function {component_alias}Page() {{\n"
+                f"  return <{component_alias} />;\n"
+                f"}}\n"
+            )
+            route_result = execute_tool("create_file", {
+                "project": "frontend",
+                "relative_path": route_path,
+                "content": page_content,
+            })
+            if str(route_result).startswith("Created file:"):
+                created_paths.append(route_path)
+
     preview_url = None
     preview_title = None
+    component_created = any(
+        block.input.get("project") == "frontend"
+        and block.input.get("relative_path", "").startswith(
+            "src/components/ai_generated_"
+        )
+        and block.input.get("relative_path", "").endswith((".tsx", ".jsx"))
+        for block in create_blocks
+    )
+    if not component_created:
+        return {
+            "text": (
+                "The feature was not completed because the required generated "
+                "component was not created."
+            ),
+            "preview_url": None,
+            "preview_title": None,
+        }
     if route and route_folder:
         feature_name = re.sub(
             r"[^a-zA-Z0-9]+",
@@ -87,12 +159,15 @@ def build_creation_response(create_blocks, tool_results):
         preview_url = route
         preview_title = feature_name
     else:
-        response_lines = [
-            "Implemented the requested feature.",
-            "",
-            "- Created: " + ", ".join(created_paths),
-            "- Testing: Not tested.",
-        ]
+        return {
+            "text": (
+                "The feature was not completed because the required Next.js "
+                "route page was not created. Expected a file at "
+                "src/app/ai_generated_<feature_name>/page.tsx."
+            ),
+            "preview_url": None,
+            "preview_title": None,
+        }
 
     return {
         "text": "\n".join(response_lines),
@@ -118,6 +193,26 @@ def get_complete_create_file_blocks(tool_blocks):
     ]
 
 
+def build_modify_response(update_blocks, tool_results):
+    """Validate a MODIFY turn and report exactly which files changed."""
+    results_by_id = {result.get("tool_use_id"): result for result in tool_results}
+    updated_paths = []
+    for block in update_blocks:
+        result = results_by_id.get(get_value(block, "id"))
+        content = result.get("content", "") if result else ""
+        if not result or result.get("is_error") or not content.startswith("Updated file:"):
+            return None
+        updated_paths.append(content.removeprefix("Updated file:").strip())
+    if not updated_paths:
+        return None
+    return {
+        "text": "Existing generated feature updated successfully.\n\nModified files:\n"
+        + "\n".join(f"- {path}" for path in updated_paths),
+        "preview_url": None,
+        "preview_title": None,
+    }
+
+
 AGENT_INSTRUCTIONS = """
 You are an AI coding assistant for the APT Utility Website.
 
@@ -127,16 +222,30 @@ using new independent files.
 
 IMPORTANT SAFETY RULES:
 
-1. Never modify, overwrite, rename, or delete existing APT
-   frontend or backend files.
+1. Never modify, overwrite, rename, or delete original APT
+   frontend or backend files. MODIFY tasks may update existing files
+   only inside approved ai_generated_* feature folders using update_file.
 
 2. Do not change existing components, pages, APIs,
    configurations, or business logic.
 
-3. Create requested features using new files only.
+3. CREATE tasks use new files only. MODIFY tasks update the relevant
+   existing generated files and must not create a replacement feature.
 
 4. Every new feature must use a dedicated folder named:
    ai_generated_<feature_name>
+
+4a. For every generated UI feature, create both files before finishing:
+    - src/app/ai_generated_<feature_name>/page.tsx
+    - src/components/ai_generated_<feature_name>/ai_generated_<FeatureName>.tsx
+   The page.tsx file must import and render the generated component.
+   Use PascalCase for every React component identifier. For example:
+   import ClipSuggestions from "@/components/ai_generated_clip_suggestions/ai_generated_ClipSuggestions";
+   export default function ClipSuggestionsPage() {
+       return <ClipSuggestions />;
+   }
+   Never use a lowercase identifier in JSX, such as <ai_generated_ClipSuggestions />.
+   Do not report success unless the route page was created.
 
 5. For Next.js pages:
    - Create a new route folder inside src/app/.
@@ -153,11 +262,33 @@ IMPORTANT SAFETY RULES:
 
 7. Reuse existing APIs wherever possible.
    Never modify existing API implementations.
+   When using an existing API helper, inspect and follow its returned response shape exactly;
+   do not guess property names such as projects versus results.
+   A helper that returns response.json() without a type does NOT reveal its
+   response shape. Use the VERIFIED API RESPONSE SHAPES below, or read one
+   existing component that calls the helper, and copy its unwrapping logic and
+   field names exactly. Never invent keys such as results, id or name.
+   Never hide a wrong key behind "?? []" or alternate-key chains (a ?? b ?? c);
+   use the single known shape and show an error or empty state otherwise.
+
+VERIFIED API RESPONSE SHAPES (backend envelope is {status, data, ...}):
+- getProjectList(page, pageSize) -> {status, data: [{project_id, project_name,
+  video_name, last_updated, active_object_count, ...}], pagination:
+  {current_page, page_size, total_pages, total_items}}. Projects are in .data,
+  NOT .results. Use project_id / project_name. Max page_size is 100.
+- getUniqueIds(projectId) -> {status, data: {project_id, objects: [{object_id,
+  start_frame, end_frame, trk_len, ...}]}}. Objects are in .data.objects.
+  Start/end frame and trajectory length are already in each object entry.
+- GET /api/v1/videos/{project_id}/unique-ids/{object_id}/ requires a ?frame=NUM
+  query parameter; without it the call returns 400. Avoid it for plain details.
+- getTrajectoryGaps(projectId, objectId, {minGap, limit}) is typed and already
+  unwraps .data -> {project_id, object_id, largest_gap, gaps: [{start_frame,
+  end_frame, gap}]}.
 
 8. Never add buttons or navigation items to existing sidebars.
 
-9. If the requested feature requires modifying an existing file,
-   do not modify it. Explain the limitation.
+9. For MODIFY tasks, inspect the existing generated implementation and
+   its dependencies before making the smallest necessary update.
 
 10. Never overwrite an existing file.
     Check whether the target path already exists before creation.
@@ -193,8 +324,8 @@ STEP 3 - IMPLEMENT:
   stop exploring and start implementation.
 - Do not continue searching for alternative implementations
   when an existing API already satisfies the requirement.
-- Create the required new files using create_file.
-- Create the route page and supporting component.
+- For CREATE, create the route page and supporting component with create_file.
+- For MODIFY, update the existing generated files with update_file.
 - Keep implementation focused on the user's request.
 - Do not create unnecessary files.
 
@@ -203,13 +334,13 @@ STEP 4 - VERIFY:
 - Check the returned file paths and creation results.
 - If possible, inspect the newly created files.
 - Do not claim that the application works unless it was tested.
-- Do not modify existing files to fix errors.
+- Do not modify original files to fix errors.
 
 IMPORTANT TOOL USAGE:
 
 - Use read-only tools only for necessary inspection.
 - Avoid repeated searches and duplicate file reads.
-- Prioritize create_file once sufficient information is available.
+- Prioritize the appropriate write tool once sufficient information is available.
 - If information is missing, explain exactly what is missing.
 - Never waste remaining tool calls on unrelated exploration.
 - If the tool budget is nearly exhausted, prioritize creating
@@ -241,7 +372,7 @@ TOOL USAGE RULES:
 - Do not repeatedly inspect unrelated components.
 - After inspecting the relevant API and one usage example,
   proceed directly to implementation.
-- Use create_file as soon as sufficient information is available.
+- Use create_file for CREATE and update_file for MODIFY as soon as sufficient information is available.
 - Do not spend the entire tool budget on exploration.
 
 RESPONSE FORMAT:
@@ -469,11 +600,18 @@ def ask_claude(user_request, return_metadata=False):
     logger.info("New agent request received")
 
     original_prompt = user_request
+    task_type = classify_code_task(user_request)
+    task_guidance = (
+        "\n\nTASK TYPE: MODIFY. Locate and inspect the existing generated feature and its dependencies. Use update_file for the smallest necessary edits; do not create a new route or feature."
+        if task_type == "MODIFY"
+        else "\n\nTASK TYPE: CREATE. Create the new generated route page and required generated components with create_file."
+    )
+    agent_prompt = original_prompt + task_guidance
 
     messages = [
         {
             "role": "user",
-            "content": original_prompt,
+            "content": agent_prompt,
         }
     ]
 
@@ -504,7 +642,7 @@ def ask_claude(user_request, return_metadata=False):
         if implementation_phase:
             available_tools = [
                 tool for tool in TOOLS
-                if get_tool_name(tool) == "create_file"
+                if get_tool_name(tool) in READ_ONLY_TOOLS | {"create_file", "update_file"}
             ]
         else:
             available_tools = (
@@ -649,7 +787,7 @@ def ask_claude(user_request, return_metadata=False):
                     "content": (
                         f"Tool '{block.name}' is not available in this phase. "
                         "Use only the tools provided to you. "
-                        "During implementation, use create_file."
+                        "During implementation, use the provided read/write tools for the task type."
                     ),
                     "is_error": True,
                 })
@@ -794,6 +932,8 @@ def ask_claude(user_request, return_metadata=False):
                 index += 1
 
         create_only_turn = (
+            task_type == "CREATE"
+            and
             bool(tool_blocks)
             and all(block.name == "create_file" for block in tool_blocks)
         )
@@ -811,6 +951,14 @@ def ask_claude(user_request, return_metadata=False):
                 )
                 return final_response if return_metadata else final_response["text"]
 
+        update_blocks = [
+            block for block in tool_blocks if block.name == "update_file"
+        ]
+        if task_type == "MODIFY" and update_blocks:
+            final_response = build_modify_response(update_blocks, tool_results)
+            if final_response is not None:
+                return final_response if return_metadata else final_response["text"]
+
         messages.append({
             "role": "user",
             "content": tool_results,
@@ -818,7 +966,7 @@ def ask_claude(user_request, return_metadata=False):
 
         messages, progress_summary = compact_conversation(
             messages,
-            original_prompt,
+            agent_prompt,
             progress_summary,
         )
 

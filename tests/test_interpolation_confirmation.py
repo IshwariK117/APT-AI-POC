@@ -85,3 +85,20 @@ def test_link_confirmation_still_works(client):
     link.assert_called_once()
     interp.assert_not_called()
     assert r["action_type"] == "link_result" and "linked successfully" in r["response"]
+
+
+@pytest.mark.parametrize("message", [
+    "Fix the Link Suggestions page",
+    "Update the Link Suggestions dropdown",
+    "Create a next-link suggestions page",
+])
+def test_link_suggestions_names_are_not_write_intents(message):
+    assert agent_api._LINK_REQUEST.search(message) is None
+
+
+@pytest.mark.parametrize("message", [
+    "Link object 0 and object 9101 in project 27",
+    "Merge object 10 and object 20",
+])
+def test_explicit_object_operations_remain_write_intents(message):
+    assert agent_api._LINK_REQUEST.search(message) is not None

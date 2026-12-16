@@ -155,6 +155,19 @@ TOOLS = [
             "required": ["project", "relative_path", "content"],
         },
     },
+    {
+        "name": "update_file",
+        "description": "Update an existing generated feature file. Only files inside src/app/ai_generated_<feature_name>/ or src/components/ai_generated_<feature_name>/ may be modified.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "enum": ["frontend", "backend"]},
+                "relative_path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["project", "relative_path", "content"],
+        },
+    },
 ]
 
 
@@ -202,6 +215,18 @@ def is_allowed_file(path):
         return False
 
     return True
+
+
+def is_generated_feature_file(project, target):
+    root = get_project_root(project)
+    parts = target.relative_to(root).parts
+    return (
+        len(parts) >= 3
+        and parts[0] == "src"
+        and parts[1] in {"app", "components"}
+        and parts[2].startswith("ai_generated_")
+        and target.is_file()
+    )
 
 
 def iter_project_files(project, relative_path="."):
@@ -410,6 +435,15 @@ def execute_tool(name, arguments):
             target.write_text(arguments["content"], encoding="utf-8")
 
             return f"Created file: {target}"
+
+        if name == "update_file":
+            if not is_generated_feature_file(project, target):
+                raise ValueError(
+                    "Only existing files inside src/app/ai_generated_* or "
+                    "src/components/ai_generated_* may be modified."
+                )
+            target.write_text(arguments["content"], encoding="utf-8")
+            return f"Updated file: {target}"
 
         raise ValueError(f"Unknown tool: {name}")
 
