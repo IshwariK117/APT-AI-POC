@@ -9,7 +9,7 @@ from anthropic import Anthropic
 
 ENV_NAME = "ANTHROPIC_API_KEY"
 MODEL_ENV_NAME = "CLAUDE_MODEL"
-DEFAULT_MODEL = "claude-sonnet-4-5"
+DEFAULT_MODEL = "claude-sonnet-5-5"
 ENV_PATH = Path(
     os.getenv("AGENT_ENV_FILE", Path(__file__).resolve().parent / ".env")
 )
@@ -33,6 +33,22 @@ def validate_key(value: str) -> None:
     if not value.startswith("sk-ant-"):
         raise ValueError("Invalid Anthropic API key format.")
     Anthropic(api_key=value).models.list(limit=1)
+
+
+def list_model_ids(value: str) -> list[str]:
+    client = Anthropic(api_key=value)
+    model_ids = []
+    after_id = None
+    while True:
+        kwargs = {"limit": 100}
+        if after_id:
+            kwargs["after_id"] = after_id
+        page = client.models.list(**kwargs)
+        model_ids.extend(item.id for item in page.data)
+        if not page.has_more or not page.data:
+            break
+        after_id = page.last_id
+    return sorted(set(model_ids))
 
 
 def _read_env() -> list[str]:

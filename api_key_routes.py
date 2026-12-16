@@ -6,7 +6,7 @@ from pydantic import BaseModel, SecretStr
 import time
 
 from anthropic import Anthropic
-from api_key_manager import DEFAULT_MODEL, get_key, get_model, mask_key, remove_key, save_key, validate_key
+from api_key_manager import DEFAULT_MODEL, get_key, get_model, list_model_ids, mask_key, remove_key, save_key, validate_key
 
 
 router = APIRouter(prefix="/agent", tags=["AI settings"])
@@ -22,6 +22,10 @@ _model_cache: tuple[str, float, list[str]] | None = None
 class ApiKeyRequest(BaseModel):
     api_key: SecretStr
     model: str = DEFAULT_MODEL
+
+
+class ModelsRequest(BaseModel):
+    api_key: SecretStr
 
 
 @router.get("/api-key/status")
@@ -61,28 +65,28 @@ def available_models():
     global _model_cache
     key = get_key()
     if not key:
-        return {"models": MODEL_CHOICES, "configured": False, "selected_model": get_model()}
+        return {"models": [], "configured": False, "selected_model": None}
     cache_key = key[-8:]
     if _model_cache and _model_cache[0] == cache_key and time.monotonic() - _model_cache[1] < _MODEL_CACHE_TTL:
         return {"models": _model_cache[2], "configured": True, "selected_model": get_model()}
     try:
-        client = Anthropic(api_key=key)
-        values = []
-        after_id = None
-        while True:
-            kwargs = {"limit": 100}
-            if after_id:
-                kwargs["after_id"] = after_id
-            page = client.models.list(**kwargs)
-            values.extend(item.id for item in page.data)
-            if not page.has_more or not page.data:
-                break
-            after_id = page.last_id
-        values = sorted(set(values))
+        values = list_model_ids(key)
         _model_cache = (cache_key, time.monotonic(), values)
     except Exception as error:
         raise HTTPException(status_code=502, detail="Unable to load available Claude models.") from error
     return {"models": values, "configured": True, "selected_model": get_model()}
+
+
+@router.post("/models")
+def models_for_api_key(request: ModelsRequest):
+    """Discover models without persisting the submitted API key."""
+    value = request.api_key.get_secret_value().strip()
+    if not value:
+        raise HTTPException(status_code=400, detail="An Anthropic API key is required.")
+    try:
+        return {"models": list_model_ids(value), "configured": False}
+    except Exception as error:
+        raise HTTPException(status_code=400, detail="Unable to load models for this API key.") from error
 
 
 @router.delete("/api-key")
