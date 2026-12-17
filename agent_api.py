@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from api_key_routes import router as api_key_router
+from agent_client import claude_usage_context, log_usage_summary, start_usage_tracking
 from main import ask_claude
 from request_router import route_request
 from data_agent.data_main import ask_data_agent
@@ -458,6 +459,8 @@ def select_link_candidate(request: CandidateSelectionRequest):
 def agent_request(request: AgentRequest):
     global _pending_data_request, _pending_link_request, _pending_candidate_selection, _recent_conversation
 
+    start_usage_tracking()
+
     if not request.message.strip():
         raise HTTPException(
             status_code=400,
@@ -880,3 +883,6 @@ def agent_request(request: AgentRequest):
             status_code=500,
             detail="The AI agent could not complete the request.",
         )
+    finally:
+        log_usage_summary()
+        claude_usage_context.set(None)
