@@ -90,7 +90,15 @@ def save_key(value: str, model: str | None = None) -> str:
     os.environ[ENV_NAME] = value
     if model is not None:
         os.environ[MODEL_ENV_NAME] = model
+    _reset_cached_client()
     return mask_key(value)
+
+
+def _reset_cached_client() -> None:
+    """Invalidate the cached Anthropic client after runtime key changes."""
+    from agent_client import reset_client
+
+    reset_client()
 
 
 def remove_key() -> None:
@@ -100,3 +108,4 @@ def remove_key() -> None:
         os.chmod(ENV_PATH, 0o600)
     os.environ.pop(ENV_NAME, None)
     os.environ.pop(MODEL_ENV_NAME, None)
+    _reset_cached_client()

@@ -1,15 +1,17 @@
 import logging
 import os
 from contextvars import ContextVar
-
+from threading import Lock
 import anthropic
 
 from config import ANTHROPIC_API_KEY, CLAUDE_MODEL, MAX_TOKENS
 
 logger = logging.getLogger(__name__)
 
+_client_lock = Lock()
 client = None
 claude_usage_context = ContextVar("claude_usage_context", default=None)
+_client_api_key = None
 
 
 def start_usage_tracking():
@@ -65,21 +67,37 @@ def log_usage_summary():
 
 
 def _get_client():
-    """Create the Anthropic client only when an agent request needs it."""
-    global client
-    if client is None:
-        api_key = os.getenv("ANTHROPIC_API_KEY") or ANTHROPIC_API_KEY
-        if not api_key:
-            raise RuntimeError(
-                "ANTHROPIC_API_KEY is not configured. "
-                "Configure it through the API-key endpoint first."
-            )
-        client = anthropic.Anthropic(api_key=api_key)
-    return client
+    """Create or refresh the Anthropic client when needed or when the key changes."""
+    global client, _client_api_key
+    api_key = os.getenv("ANTHROPIC_API_KEY") or ANTHROPIC_API_KEY
+    if not api_key:
+        raise RuntimeError(
+            "ANTHROPIC_API_KEY is not configured. "
+            "Configure it through the API-key endpoint first."
+        )
+    with _client_lock:
+        # Preserve an externally injected mock `client` when `_client_api_key` is unset.
+        if client is None or (_client_api_key is not None and api_key != _client_api_key):
+            client = anthropic.Anthropic(api_key=api_key)
+            _client_api_key = api_key
+        return client
+
+
+def reset_client():
+    """Clear the cached Anthropic client after runtime key updates or removal."""
+    global client, _client_api_key
+    with _client_lock:
+        client = None
+        _client_api_key = None
+
+
+def get_active_model():
+    """Return the currently configured Claude model ID."""
+    return os.getenv("CLAUDE_MODEL") or CLAUDE_MODEL
 
 
 def _get_model():
-    return os.getenv("CLAUDE_MODEL") or CLAUDE_MODEL
+    return get_active_model()
 
 
 def log_claude_usage(response, purpose):

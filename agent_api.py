@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from api_key_manager import get_key, get_model
 from api_key_routes import router as api_key_router
 from agent_client import claude_usage_context, log_usage_summary, start_usage_tracking
 from main import ask_claude
@@ -51,10 +52,16 @@ _PROJECT_OBJECT_COUNT_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _GAP_REQUEST = re.compile(r"\b(?:missing\s+frames?|gaps?)\b", re.IGNORECASE)
+_NON_WRITE_LINK_QUERY = re.compile(
+    r"\b(?:next\s+link(?:ing)?|which\s+object\s+should\s+i\s+link|"
+    r"linking\s+suggestions?|suggest(?:ed)?\s+links?)\b"
+    r"|^\s*(?:what|why|how|explain|describe)\b",
+    re.IGNORECASE,
+)
 _CONFIRM_LINK = re.compile(r"^\s*confirm\s+link\s*$", re.IGNORECASE)
 _CANCEL_LINK = re.compile(r"^\s*cancel\s+link\s*$", re.IGNORECASE)
-_CONFIRM_LINK = re.compile(r"^\s*confirm\s+link\s*$", re.IGNORECASE)
-_CANCEL_LINK = re.compile(r"^\s*cancel\s+link\s*$", re.IGNORECASE)
+_CONFIRM_INTERPOLATION = re.compile(r"^\s*confirm\s+interpolation\s*$", re.IGNORECASE)
+_CANCEL_INTERPOLATION = re.compile(r"^\s*cancel\s+interpolation\s*$", re.IGNORECASE)
 
 
 def _link_ids(message: str) -> list[int]:
@@ -321,29 +328,74 @@ class CandidateSelectionRequest(BaseModel):
     candidate_id: int
 
 
+@app.get("/health")
+def health_check():
+    """Return service liveness and configuration status without exposing secrets."""
+    return {
+        "status": "ok",
+        "model": get_model(),
+        "key_configured": bool(get_key()),
+    }
+
+
+def _interpolation_success_text(action, remaining):
+    response = f"Filled missing trajectory gaps for Project {action['project_id']}."
+    if remaining is None:
+        return response + " The result could not be verified."
+    if remaining == 0:
+        return response + " Verified: no missing trajectory gaps remain."
+    return response + f" Verification found {remaining} gap(s) still remaining."
+
+
+def _run_interpolation_confirmation(action_id: str | None = None) -> tuple[bool, str]:
+    """Execute a pending interpolation action and ensure single-use cleanup."""
+    try:
+        _, action, remaining = execute_confirmed_interpolation(action_id)
+        return True, _interpolation_success_text(action, remaining)
+    except Exception as error:
+        logger.exception("Confirmed interpolation failed")
+        return False, f"The trajectory gaps could not be filled: {error}"
+    finally:
+        cancel_link_action(action_id)
+
+
+def _run_link_confirmation(action_id: str | None = None) -> tuple[bool, str]:
+    """Execute a pending link action and ensure single-use cleanup."""
+    try:
+        _, verified, action = execute_confirmed_link(action_id)
+        return True, _link_success_text(verified, action)
+    except LinkBackendError as error:
+        logger.info("Link rejected by backend | error=%s", error)
+        return False, f"The link was not performed: {error}"
+    except Exception:
+        logger.exception("Confirmed link execution failed")
+        return False, "The link could not be completed. No success was reported."
+    finally:
+        cancel_link_action(action_id)
+
+
 @app.post("/agent/interpolation/confirm")
 def confirm_interpolation(request: LinkActionRequest):
     request_id, execution_log = new_execution()
     add_event(execution_log, "Confirmation action", "running", action="confirm")
     if get_pending_link_action(request.action_id) is None:
         add_event(execution_log, "Confirmation action", "failed", action="confirm")
-        return attach({"success": False, "action_type": "write_error", "response": "This interpolation confirmation is expired or unavailable."}, request_id, execution_log)
-    try:
-        result, action, remaining = execute_confirmed_interpolation(request.action_id)
-        response = f"Filled missing trajectory gaps for Project {action['project_id']}."
-        if remaining is None:
-            response += " The result could not be verified."
-        elif remaining == 0:
-            response += " Verified: no missing trajectory gaps remain."
-        else:
-            response += f" Verification found {remaining} gap(s) still remaining."
-    except Exception as error:
-        logger.exception("Confirmed interpolation failed")
-        response = f"The trajectory gaps could not be filled: {error}"
-    finally:
-        cancel_link_action(request.action_id)
-    add_event(execution_log, "Confirmation action", "completed", action="confirm")
-    return attach({"success": True, "action_type": "write_result", "response": response}, request_id, execution_log)
+        return attach(
+            {"success": False, "action_type": "write_error", "response": "This interpolation confirmation is expired or unavailable."},
+            request_id,
+            execution_log,
+        )
+    succeeded, response = _run_interpolation_confirmation(request.action_id)
+    add_event(execution_log, "Confirmation action", "completed" if succeeded else "failed", action="confirm")
+    return attach(
+        {
+            "success": succeeded,
+            "action_type": "write_result" if succeeded else "write_error",
+            "response": response,
+        },
+        request_id,
+        execution_log,
+    )
 
 
 def _confirmation_payload(action):
@@ -358,8 +410,6 @@ def _confirmation_payload(action):
         ):
         if key in action:
             payload[key] = action[key]
-    if "action_kind" in action:
-        payload["action_kind"] = action["action_kind"]
     return payload
 
 
@@ -381,23 +431,25 @@ def confirm_link(request: LinkActionRequest):
     pending = get_pending_link_action(request.action_id)
     if pending is not None and pending.get("action_kind") == "interpolation":
         return confirm_interpolation(request)
-    if pending is None:
-        request_id, execution_log = new_execution()
-        add_event(execution_log, "Confirmation action", "failed", action="confirm")
-        return attach({"success": False, "action_type": "link_error", "response": "This link confirmation is expired or no longer available."}, request_id, execution_log)
-    try:
-        _, verified, action = execute_confirmed_link(request.action_id)
-        response = _link_success_text(verified, action)
-    except LinkBackendError as error:
-        response = f"The link was not performed: {error}"
-    except Exception:
-        logger.exception("Confirmed link execution failed")
-        response = "The link could not be completed. No success was reported."
-    finally:
-        cancel_link_action(request.action_id)
     request_id, execution_log = new_execution()
-    add_event(execution_log, "Confirmation action", "completed", action="confirm")
-    return attach({"success": True, "action_type": "link_result", "response": response}, request_id, execution_log)
+    if pending is None:
+        add_event(execution_log, "Confirmation action", "failed", action="confirm")
+        return attach(
+            {"success": False, "action_type": "link_error", "response": "This link confirmation is expired or no longer available."},
+            request_id,
+            execution_log,
+        )
+    succeeded, response = _run_link_confirmation(request.action_id)
+    add_event(execution_log, "Confirmation action", "completed" if succeeded else "failed", action="confirm")
+    return attach(
+        {
+            "success": succeeded,
+            "action_type": "link_result" if succeeded else "link_error",
+            "response": response,
+        },
+        request_id,
+        execution_log,
+    )
 
 
 @app.post("/agent/link/cancel")
@@ -491,54 +543,51 @@ def agent_request(request: AgentRequest):
 
         if pending_link is not None:
             confirmation_action = None
-            if _CONFIRM_LINK.fullmatch(request.message):
+            pending_kind = pending_link.get("action_kind", "link")
+            action_succeeded = True
+            is_confirm = (
+                (_CONFIRM_INTERPOLATION.fullmatch(request.message) is not None)
+                if pending_kind == "interpolation"
+                else (_CONFIRM_LINK.fullmatch(request.message) is not None)
+            )
+            is_cancel = (
+                _CANCEL_LINK.fullmatch(request.message) is not None
+                or _CANCEL_INTERPOLATION.fullmatch(request.message) is not None
+            )
+
+            if is_confirm and pending_kind == "interpolation":
+                logger.info(
+                    "Interpolation confirmation received | action_id=%s | project_id=%s",
+                    pending_link["action_id"], pending_link["project_id"],
+                )
+                action_succeeded, response = _run_interpolation_confirmation()
+                agent_type = "DATA"
+            elif is_confirm:
                 logger.info(
                     "Link confirmation received | action_id=%s | project_id=%s | "
                     "object_1_id=%s | object_2_id=%s",
                     pending_link["action_id"], pending_link["project_id"],
-                    pending_link["object_1_id"], pending_link["object_2_id"],
+                    pending_link.get("object_1_id"), pending_link.get("object_2_id"),
                 )
-                try:
-                    try:
-                        result, verified, action = execute_confirmed_link()
-                    finally:
-                        # Never leave a consumed/failed action behind.
-                        cancel_link_action()
-                except LinkBackendError as error:
-                    response = f"The link was not performed: {error}"
-                    logger.info("Link rejected by backend | error=%s", error)
-                except Exception:
-                    logger.exception("Confirmed link execution failed")
-                    response = "The link could not be completed. No success was reported."
-                else:
-                    response = (
-                        f"Objects linked successfully. Object ID {action['object_2_id']} "
-                        f"was linked into surviving Object ID {action['object_1_id']} "
-                        f"in Project {action['project_id']}."
-                    )
-                    if verified:
-                        response += " Updated object information was verified successfully."
-                    else:
-                        response += " The link succeeded, but updated information could not be verified."
+                action_succeeded, response = _run_link_confirmation()
                 agent_type = "DATA"
-                add_event(execution_log, "Confirmation action", "completed", agent=agent_type, action="confirm")
-            elif _CANCEL_LINK.fullmatch(request.message):
+            elif is_cancel:
                 logger.info(
-                    "Link cancellation received | action_id=%s | project_id=%s",
-                    pending_link["action_id"], pending_link["project_id"],
+                    "Pending %s cancellation received | action_id=%s | project_id=%s",
+                    pending_kind, pending_link["action_id"], pending_link["project_id"],
                 )
                 cancel_link_action()
-                response = "The pending link operation was cancelled."
+                response = f"The pending {pending_kind} operation was cancelled."
                 agent_type = "DATA"
                 add_event(execution_log, "Confirmation action", "completed", agent=agent_type, action="cancel")
             else:
                 logger.info(
-                    "Link confirmation still pending | action_id=%s | project_id=%s",
-                    pending_link["action_id"], pending_link["project_id"],
+                    "Confirmation still pending | kind=%s | action_id=%s | project_id=%s",
+                    pending_kind, pending_link["action_id"], pending_link["project_id"],
                 )
                 response = (
                     format_interpolation_preview(pending_link)
-                    if pending_link.get("action_kind") == "interpolation"
+                    if pending_kind == "interpolation"
                     else format_link_preview(pending_link)
                 )
                 confirmation_action = pending_link
@@ -551,7 +600,7 @@ def agent_request(request: AgentRequest):
             _recent_conversation = _recent_conversation[-6:]
             logger.info("Final agent response returned | agent=%s", agent_type)
             result_payload = {
-                "success": True,
+                "success": action_succeeded,
                 "agent": agent_type,
                 "response": response,
             }
@@ -560,21 +609,37 @@ def agent_request(request: AgentRequest):
             if confirmation_action is not None:
                 result_payload["action_type"] = "confirmation_required"
                 result_payload["action"] = _confirmation_payload(confirmation_action)
+            elif is_cancel:
+                result_payload["action_type"] = "link_cancelled"
             else:
-                result_payload["action_type"] = "link_result"
+                result_payload["action_type"] = (
+                    ("write_result" if action_succeeded else "write_error")
+                    if pending_kind == "interpolation"
+                    else ("link_result" if action_succeeded else "link_error")
+                )
             return result_payload
 
-        # Gap/report requests can mention "link" while explaining what the
-        # user does *not* want.  Keep those on the DATA path so a request for
-        # the largest trajectory gaps never becomes an incomplete link action.
+        # Gap, next-link suggestion, and conceptual questions can mention "link"
+        # without requesting a write merge. Keep those on the router / DATA path.
         is_gap_request = bool(_GAP_REQUEST.search(request.message))
-        is_next_link_request = bool(_NEXT_LINK_REQUEST.search(request.message))
+        is_non_write_link_query = bool(_NON_WRITE_LINK_QUERY.search(request.message)) and len(_link_ids(request.message)) < 2
         is_new_link_request = (
             bool(_LINK_REQUEST.search(request.message))
             and not is_gap_request
-            and not is_next_link_request
+            and not is_non_write_link_query
         )
-        if is_new_link_request or _pending_link_request is not None:
+        is_pending_link_followup = (
+            _pending_link_request is not None
+            and (
+                _PENDING_ANSWER.fullmatch(request.message) is not None
+                or bool(_link_ids(request.message))
+                or _data_value(request.message, "project") is not None
+            )
+        )
+        if not is_new_link_request and not is_pending_link_followup:
+            _pending_link_request = None
+
+        if is_new_link_request or is_pending_link_followup:
             logger.info("Request identified as LINK operation")
             if is_new_link_request:
                 # A complete new link request must never inherit IDs from a
@@ -857,11 +922,7 @@ def agent_request(request: AgentRequest):
             result_payload["preview_url"] = preview_url
             result_payload["preview_title"] = preview_title
         if link_confirmation_action is not None:
-            result_payload["action_type"] = (
-                "interpolation_confirmation_required"
-                if link_confirmation_action.get("action_kind") == "interpolation"
-                else "confirmation_required"
-            )
+            result_payload["action_type"] = "confirmation_required"
             result_payload["action"] = _confirmation_payload(link_confirmation_action)
             logger.info(
                 "Structured write confirmation response | action_type=%s | "

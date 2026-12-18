@@ -180,7 +180,12 @@ def get_project_root(project):
     if project not in roots:
         raise ValueError("Invalid project.")
 
-    return Path(roots[project]).resolve()
+    root = Path(roots[project]).resolve()
+    # Validate lazily so CHAT, DATA, and test imports work without local repo clones.
+    if not root.is_dir():
+        raise ValueError(f"{project.capitalize()} directory not found: {root}")
+
+    return root
 
 
 def resolve_path(project, relative_path):
